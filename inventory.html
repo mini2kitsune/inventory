@@ -3248,8 +3248,8 @@ const UTEET_LINEAGE_BASIS = '殿ご教示・店の対応表 2026-11-22（写真 
 const UTEET_QUOLINE = n => ({ label: `クオライン${n}`, re: new RegExp('クオライン\\s*[\\/・.\\-]?\\s*' + n + '(?!\\d)') });
 const UTEET_COSME_CURL = (label, code) => ({ label, re: new RegExp('コスメ(?:カール)?\\s*' + code + '(?![A-Z0-9])') });
 const UTEET_PRISM_PLUS_H = { label: 'プリズムプラスH', re: /(?:プリズム\s*プラス|PRISM\s*PLUS)\s*H(?![A-Z0-9])/ };
-// クオライン OX（1剤OX・容量違い・OX 1000ml）。『OX6％』『オキシ』（酸化剤）と混同しないよう、ブランド語『クオライン』を伴うもの、または先頭が『OX 1000ml』のものだけ。
-const UTEET_QUOLINE_OX = { label: 'クオラインOX', re: /クオライン\s*(?:1\s*剤\s*)?[\/・.\-]?\s*OX(?![A-Z0-9])|^OX\s*1000\s*ML/ };
+// クオライン OX（1剤OX・容量違い）。『OX6％』『オキシ』『OX 1000ml』単独（酸化剤・色用OXと区別不能）と混同しないよう、ブランド語『クオライン』を伴うものだけ。『クオライン(1剤)OX』等の表記ゆれも拾う。
+const UTEET_QUOLINE_OX = { label: 'クオラインOX', re: /クオライン\s*(?:[(（]\s*)?(?:1\s*剤\s*[)）]?\s*)?[\/・.\-]?\s*OX(?![A-Z0-9])/ };
 const UTEET_PRISM_PLUS_2 = { label: 'プリズムプラス2液', re: /(?:プリズム\s*プラス|PRISM\s*PLUS)\s*(?:第\s*)?2\s*(?:液|剤)/ };
 const UTEET_ADD_BASIS = '殿ご教示（店の対応表に加えて）2026-11-28';
 const UTEET_LINEAGE_TABLE = [
@@ -3827,7 +3827,7 @@ function compareNewRecommendation(p, ctx) {
   const items = lineage.filter(id => id !== p.id).concat([p.id]).map(id => {
     const x = pMap.get(id); const s = lr.perProduct.get(id);
     return {
-      id, role: id === p.id ? '新' : '旧', name: x ? x.name : id, vendorName: x ? vname(x.vendorId) : '', src: id === p.id ? [] : (direct && direct.has(id) ? srcOf(id) : srcAny(id)), deep: id !== p.id && !(direct && direct.has(id)),
+      id, role: id === p.id ? '新' : '旧', name: x ? x.name : id, inactive: !!(x && x.active === false), vendorName: x ? vname(x.vendorId) : '', src: id === p.id ? [] : (direct && direct.has(id) ? srcOf(id) : srcAny(id)), deep: id !== p.id && !(direct && direct.has(id)),
       qty: s ? s.qty : 0, count: s ? s.count : 0, firstMs: s ? s.firstMs : null, lastMs: s ? s.lastMs : null,
       share: !mo.insufficient && s ? s.qty / mo.denomA : 0,
       spanMonths: s ? (s.lastMs - s.firstMs) / COMPARE_MONTH_MS : 0,
@@ -3850,7 +3850,7 @@ function compareBasisText(nw) {
   if (nw.mode === 'locked') return { text: `殿が手入力で固定（月${f1(nw.cur.monthly)}本）`, detail: [] };
   const tag = it => it.src.length ? `（${it.src.join('・')}）` : '';
   const spanTxt = it => it.count >= 2 ? `${f1(it.spanMonths)}か月` : (it.count === 1 ? '1回のみ' : '発注なし');
-  const oldLine = it => `旧 ${it.name}（${it.vendorName}）月約${f1(it.share)}本（参考）（${spanTxt(it)}）${tag(it)}`; // 旧ごとの月◯本は合計の内訳の目安（足し算は合計と一致しない）
+  const oldLine = it => `旧 ${it.name}（${it.vendorName}）${it.inactive ? '（非表示）' : ''}月約${f1(it.share)}本（参考）（${spanTxt(it)}）${tag(it)}`; // 旧ごとの月◯本は合計の内訳の目安（足し算は合計と一致しない）
   const olds = nw.items.filter(it => it.role === '旧'); const self = nw.items.find(it => it.role === '新');
   const parts = [];
   const detail = [];
@@ -3867,7 +3867,7 @@ function compareBasisText(nw) {
 // §12.12 ① 合算した旧の商品名を、モード（auto・履歴不足・手動固定）にかかわらず1行で全部出す。旧が1つもなく見つからないIDもなければ ''。画面側で esc する。
 function compareOldsLine(nw) {
   const olds = (nw.items || []).filter(it => it.role === '旧');
-  const parts = olds.map(it => `${it.name}（${it.vendorName}${it.src.length ? '・' + it.src.join('・') : ''}）${it.deep ? '（旧の旧）' : ''}`);
+  const parts = olds.map(it => `${it.name}（${it.vendorName}${it.src.length ? '・' + it.src.join('・') : ''}）${it.inactive ? '（非表示）' : ''}${it.deep ? '（旧の旧）' : ''}`);
   (nw.missingIds || []).forEach(id => parts.push(`旧が見つかりません（ID: ${id}）`));
   return parts.length ? `合算した旧: ${parts.join('／')}` : '';
 }
