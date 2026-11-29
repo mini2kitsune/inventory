@@ -2521,7 +2521,11 @@ async function saveStockChanges() {
 function generateOrderRecommendations() {
   orderCart = [];
   const now = new Date();
-  const p2bPlan = P2B_ENABLED ? buildP2bPlan(DATA.products, DATA.vendors, DATA.orderHistory, now) : null; // §11.2 flag が false なら新しい処理は動かない
+  let p2bPlan = null; // §11.2 flag が false なら新しい処理は動かない
+  if (P2B_ENABLED) {
+    try { p2bPlan = buildP2bPlan(DATA.products, DATA.vendors, DATA.orderHistory, now); }
+    catch (e) { console.warn('P2b plan failed; fallback to legacy', e); p2bPlan = null; } // 安全弁: 失敗したら旧方式
+  }
   DATA.products.forEach(p => {
     if (p.active === false || DATA.vendors.find(v => v.id === p.vendorId)?.isActive === false) return;
     const pl = p2bPlan && p2bPlan.get(p.id);
@@ -4275,7 +4279,11 @@ async function seedBlankToelReferenceValues() {
   if (!sbClient) return 0;
   const pending = [];
   // §11.3 P2b: 仮の結び付けを持つトエルの色は新方式の対象なので seed で上書きしない（結び付けのない色は今までどおり）
-  const p2bProv = P2B_ENABLED ? compareProvisionalPred(buildMappingTable(DATA.products, DATA.vendors, DATA.orderHistory, new Date()), DATA.products).pred : null;
+  let p2bProv = null;
+  if (P2B_ENABLED) {
+    try { p2bProv = compareProvisionalPred(buildMappingTable(DATA.products, DATA.vendors, DATA.orderHistory, new Date()), DATA.products).pred; }
+    catch (e) { console.warn('P2b plan failed; fallback to legacy', e); p2bProv = null; } // 安全弁: 失敗したら今までどおり（skipしない）
+  }
   DATA.products.forEach(product => {
     if (DATA.vendors.find(v => v.id === product.vendorId)?.name !== 'ミツイ' || !isToelProduct(product)) return;
     if (hasDemandLinkOrLock(product)) return; // 後継元リンクまたは手動固定がある商品は自動上書きしない
