@@ -2521,8 +2521,11 @@ async function saveStockChanges() {
 function generateOrderRecommendations() {
   orderCart = [];
   const now = new Date();
+  const p2bPlan = P2B_ENABLED ? buildP2bPlan(DATA.products, DATA.vendors, DATA.orderHistory, now) : null; // §11.2 flag が false なら新しい処理は動かない
   DATA.products.forEach(p => {
     if (p.active === false || DATA.vendors.find(v => v.id === p.vendorId)?.isActive === false) return;
+    const pl = p2bPlan && p2bPlan.get(p.id);
+    if (pl) { if (pl.rec > 0) orderCart.push({ productId: p.id, quantity: pl.rec, p2b: { rowId: pl.rowId, basis: pl.basisText, oldsLine: pl.oldsLine } }); return; } // 新方式（比較表の『新』と同じ数）
     const vendor = DATA.vendors.find(v => v.id === p.vendorId);
     const leadDays = vendor?.leadTimeDays || 7;
     const minStock = p.minStock || 0;
@@ -3001,6 +3004,9 @@ function getOldVendorReference(targetProduct) {
 }
 
 // ---- 旧→新 対応表（確認用・読み取り専用）。docs/inventory_mapping_table_proposal.md §7 ----
+// P2b ゴーライブのスイッチ（1か所）。true: 発注カゴの推奨数に比較表の『新方式』の数を使う（結び付けを持つ商品だけ・DBには書かない）／トエルの色の seed を止める。
+// false にして push すると、推奨数・seed・発注カゴは完全に旧方式へ戻る（即戻し手順）。docs/inventory_successor_demand_design.md §11
+const P2B_ENABLED = true;
 // MAPPING-PURE-BEGIN
 const MAPPING_WINDOW_DAYS = 180; // 設計書 §2 と同じ窓
 // 殿ご教示 2026-11-22: 下記すべての系統を「確実」として扱う（M=ミント等のメーカー色名との食い違いは注記のみ）
@@ -4022,6 +4028,17 @@ function buildCompareTable(products, vendors, orderHistory, now) {
   const alert = { toel: groups[0].counts.alert, uteet: groups[1].counts.alert, other: groups[2].counts.alert };
   return { buckets, groups, alert, excluded, counts: { shown, oldSide, noLink: oldSide, total: all.length, excluded: excluded.length, linked: all.filter(r => r.linked).length, unlinked: all.filter(r => r.bucket === 'unlinked').length }, mappingCounts: table.counts };
 }
+// P2b（§11.2）発注カゴ用の計画。buildCompareTable を1回呼び、表示対象で結び付けあり（linked）かつ比較表から外していない行だけを Map にする。
+// 発注カゴの数＝比較表の『新』の数（同じ関数の同じ結果）。読むだけ（DATA・orderCart・demandMeta・storage は書かない）。
+function buildP2bPlan(products, vendors, orderHistory, now) {
+  const plan = new Map();
+  const t = buildCompareTable(products, vendors, orderHistory, now);
+  (t.groups || []).forEach(g => (g.ranks || []).forEach(k => k.rows.concat(k.nameOnly || []).forEach(r => {
+    if (!r.linked || !r.nw || !r.p) return;
+    plan.set(r.p.id, { rec: r.nw.rec, target: r.nw.target, monthly: r.nw.monthly, mode: r.nw.mode, rowId: r.rowId, basisText: compareBasisText(r.nw).text, oldsLine: compareOldsLine(r.nw) });
+  })));
+  return plan;
+}
 // COMPARE-PURE-END
 
 // 描画（HTML 文字列を作って #mappingBody に入れるだけ。DATA は読むだけで書かない）
@@ -4257,9 +4274,12 @@ window.addEventListener('hashchange', maybeOpenCompareFromHash);
 async function seedBlankToelReferenceValues() {
   if (!sbClient) return 0;
   const pending = [];
+  // §11.3 P2b: 仮の結び付けを持つトエルの色は新方式の対象なので seed で上書きしない（結び付けのない色は今までどおり）
+  const p2bProv = P2B_ENABLED ? compareProvisionalPred(buildMappingTable(DATA.products, DATA.vendors, DATA.orderHistory, new Date()), DATA.products).pred : null;
   DATA.products.forEach(product => {
     if (DATA.vendors.find(v => v.id === product.vendorId)?.name !== 'ミツイ' || !isToelProduct(product)) return;
     if (hasDemandLinkOrLock(product)) return; // 後継元リンクまたは手動固定がある商品は自動上書きしない
+    if (p2bProv && p2bProv.has(product.id)) return;
     const reference = getOldVendorReference(product);
     if (reference?.status === 'mapping-missing' || reference?.status === 'vendor-missing') return;
     // 旧履歴が6か月窓から外れても 0 に書き換えない（殿承認 2026-11-22 Q5）
