@@ -2021,6 +2021,7 @@ function renderOrderView(el) {
             <span>現在庫: ${item.product.stock}</span>
             <span>最低: ${item.product.minStock || 0}</span>
           </div>
+          ${p2bCardLineHtml(item)}
           <div style="display:flex;align-items:center;justify-content:space-between;margin-top:10px;">
             <div class="order-qty-ctrl">
               <button class="order-qty-btn minus" onclick="changeCartQty(${idx},-1)">−</button>
@@ -4210,6 +4211,20 @@ function maybeOpenMappingFromHash() {
 window.addEventListener('hashchange', maybeOpenMappingFromHash);
 
 // ---- 推奨数の比較表（試算）の描画。HTML を作って #compareBody に入れるだけ。DATA は読むだけで書かない ----
+// P2b: 発注カードの1行（p2b がある＝新方式のカードだけ。旧方式のカードは空文字）。すべて esc を通す
+function p2bCardLineHtml(item) {
+  const b = item && item.p2b;
+  if (!b) return '';
+  const old = b.oldsLine ? `／${b.oldsLine}` : '';
+  return `<div class="p2b-line" style="font-size:11px;color:var(--text-sub);margin-top:4px;overflow-wrap:anywhere;word-break:break-all;">${esc(`新方式（比較表 ${b.rowId} と同じ数）・根拠: ${b.basis}${old}`)}</div>`;
+}
+// P2b: 比較表の文言（P2B_ENABLED が false のときは今までの文言）
+function compareHeadLineText(cur, nw) {
+  return P2B_ENABLED ? `旧方式 ${cur}個 → 新方式 ${nw}個（発注に使う数）` : `今 ${cur}個 → 新 ${nw}個`;
+}
+function compareTopNoticeText() {
+  return P2B_ENABLED ? '発注カゴは新方式の数を使っています（比較表の「新方式」と同じ数）' : 'これは試算です。発注には使われません。今の推奨数は変わりません。';
+}
 function compareCardHtml(r) {
   const neg = r.diff < 0;
   const diffTxt = r.diff > 0 ? `+${r.diff}` : String(r.diff);
@@ -4219,7 +4234,7 @@ function compareCardHtml(r) {
   const detail = r.basis.detail.length ? `<div style="font-size:11px;color:var(--text-sub);margin-top:2px;">${r.basis.detail.map(d => `<div>・${esc(d)}</div>`).join('')}</div>` : '';
   return `<div style="background:var(--surface2);border-radius:12px;padding:10px 12px;margin-bottom:8px;font-size:13px;">
     <div><span style="display:inline-block;background:rgba(108,99,255,0.25);border-radius:8px;padding:1px 8px;font-size:12px;margin-right:6px;">${esc(r.rowId)}</span>${productNameHtml(r.p.name)}（${esc(r.vendorName)}）${tags}</div>
-    <div style="margin-top:4px;font-weight:700;">今 ${r.cur.rec}個 → 新 ${r.nw.rec}個 <span style="color:${diffColor};">（差 ${esc(diffTxt)}）</span></div>
+    <div style="margin-top:4px;font-weight:700;">${esc(compareHeadLineText(r.cur.rec, r.nw.rec))} <span style="color:${diffColor};">（差 ${esc(diffTxt)}）</span></div>
     <div style="margin-top:2px;color:var(--text-sub);">目標 今 ${r.cur.target} → 新 ${r.nw.target}／在庫 ${esc(r.p.stock)}／最低在庫 ${r.cur.minStock}</div>
     <div style="margin-top:4px;">根拠: ${esc(r.basis.text)}</div>
     ${r.oldsLine ? `<div style="font-size:12px;margin-top:2px;">${esc(r.oldsLine)}</div>` : ''}
@@ -4234,7 +4249,7 @@ function renderCompareModal() {
   const body = document.getElementById('compareBody');
   if (!body) return;
   const t = buildCompareTable(DATA.products, DATA.vendors, DATA.orderHistory, new Date());
-  let html = `<div style="background:rgba(255,193,7,0.12);border:1px solid var(--warning);border-radius:12px;padding:10px 12px;margin-bottom:10px;font-size:14px;font-weight:700;">これは試算です。発注には使われません。今の推奨数は変わりません。</div>
+  let html = `<div style="background:rgba(255,193,7,0.12);border:1px solid var(--warning);border-radius:12px;padding:10px 12px;margin-bottom:10px;font-size:14px;font-weight:700;">${esc(compareTopNoticeText())}</div>
     <div style="font-size:13px;margin-bottom:8px;"><div style="font-weight:700;">計算のしかた</div>
       <div style="color:var(--text-sub);">新方式は、後継元（旧の商品）と本人の直近6か月の発注をまとめて、1か月に何本使っているかを出します。最後の1回はまだ使い切っていない分として除き、最後の発注から間が空いているときは少なめに見ます。発注が1回しかない商品は、今までの月間消費量を使います。</div>
       <div style="color:var(--text-sub);margin-top:4px;">目標の在庫は「3週間分」と「殿が決めた最低在庫」の多い方です。推奨数は、目標の在庫から今の在庫（新品の数）を引いた数です。</div></div>
