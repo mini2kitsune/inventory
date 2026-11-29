@@ -3250,7 +3250,15 @@ const UTEET_COSME_CURL = (label, code) => ({ label, re: new RegExp('コスメ(?:
 const UTEET_PRISM_PLUS_H = { label: 'プリズムプラスH', re: /(?:プリズム\s*プラス|PRISM\s*PLUS)\s*H(?![A-Z0-9])/ };
 // クオライン OX（1剤OX・容量違い）。『OX6％』『オキシ』『OX 1000ml』単独（酸化剤・色用OXと区別不能）と混同しないよう、ブランド語『クオライン』を伴うものだけ。『クオライン(1剤)OX』等の表記ゆれも拾う。
 const UTEET_QUOLINE_OX = { label: 'クオラインOX', re: /クオライン\s*(?:[(（]\s*)?(?:1\s*剤\s*[)）]?\s*)?[\/・.\-]?\s*OX(?![A-Z0-9])/ };
-const UTEET_PRISM_PLUS_2 = { label: 'プリズムプラス2液', re: /(?:プリズム\s*プラス|PRISM\s*PLUS)\s*(?:第\s*)?2\s*(?:液|剤)/ };
+// ローションBR2 の旧（殿ご回答 Q-L 2026-11-29・暫定）= ②『コスメカール プリズムプラス アフターローション 800ml』。
+// 名前に『プリズムプラス』＋『アフターローション』の両方（『コスメカール』『800ml』の有無・全角半角・スペースは問わない。容量違いは合算し、根拠欄に名前を出す）。
+// 結ばない: ①『アフターローション』単独／③『コスメカール アフターローション 2剤 400ml』（プリズムプラスの語なし）／④『プリズムプラス 2液』／⑤『コスメ2剤』『第2液』。
+// 【差し替え手順】殿が別の番号を選んだら、下の UTEET_LOTION2_OLD の re を差し替える（①=アフターローション単独 /アフターローション(?!.*(?:プリズム|コスメ))/、③=コスメカール アフターローション 2剤、④=UTEET_PRISM_PLUS_2）。
+// 確定したら UTEET_LINEAGE_TABLE の ローションBR2 行の provisional: true を外し、basis を UTEET_ADD_BASIS に戻す。
+const UTEET_PRISM_PLUS_2 = { label: 'プリズムプラス2液', re: /(?:プリズム\s*プラス|PRISM\s*PLUS)\s*(?:第\s*)?2\s*(?:液|剤)/ }; // ④ 現在は結ばない（差し替え用に残す）
+const UTEET_PRISM_PLUS_AFTER = { label: 'コスメカール プリズムプラス アフターローション', re: /(?:プリズム\s*プラス|PRISM\s*PLUS)[\s\/・.\-]*(?:アフター|AFTER)\s*(?:ローション|LOTION)/ };
+const UTEET_LOTION2_OLD = UTEET_PRISM_PLUS_AFTER;
+const UTEET_LOTION2_BASIS = '殿ご回答（暫定）2026-11-29 Q-L: 旧は②コスメカール プリズムプラス アフターローション 800ml';
 const UTEET_ADD_BASIS = '殿ご教示（店の対応表に加えて）2026-11-28';
 const UTEET_LINEAGE_TABLE = [
   { key: 'ストレートSH', newRe: /^ストレートSH(?![A-Z])/, olds: [UTEET_QUOLINE(280)], judge: '確実' },
@@ -3268,9 +3276,10 @@ const UTEET_LINEAGE_TABLE = [
     note: 'アプリ内のウトエト12点にこの名前の商品はありません（クリームOX／BR2 と同じとは推測しません）' },
   { key: 'クリームOX', newRe: /^クリーム\s*OX(?![A-Z0-9])/, olds: [UTEET_QUOLINE_OX], judge: '確実', basis: UTEET_ADD_BASIS,
     note: '殿ご教示（2026-11-28）クオライン OX → クリーム OX。クオライン OX が複数の容量・名前であれば合計' },
-  { key: 'ローションBR2', newRe: /^ローション\s*BR2(?![A-Z0-9])/, olds: [UTEET_PRISM_PLUS_2], judge: '確実', basis: UTEET_ADD_BASIS,
-    warnRe: /コスメ(?:カール)?\s*(?:第\s*)?2\s*(?:液|剤)/,
-    note: '殿ご教示（2026-11-28）カール用ローション（2剤）← プリズムプラス 2液。ウトエトのローションはこの1点のみ（クリーム BR2／OX とは別商品）。旧コスメカールの2剤は結んでいません' },
+  { key: 'ローションBR2', newRe: /^ローション\s*BR2(?![A-Z0-9])/, olds: [UTEET_LOTION2_OLD], judge: '確実', provisional: true, showOldNames: true, basis: UTEET_LOTION2_BASIS,
+    // 結ばないが気になる旧（①単独アフターローション・③コスメカール アフターローション2剤・④プリズムプラス2液・⑤コスメ2剤）。暫定の結び付けを壊さぬよう注記のみ（R1にしない）
+    warnRe: /(?:^|[^A-Z0-9ァ-ヶー])(?:アフター\s*ローション|(?:プリズム\s*プラス|PRISM\s*PLUS)\s*(?:第\s*)?2\s*(?:液|剤)|コスメ(?:カール)?\s*(?:第\s*)?2\s*(?:液|剤))/, warnSoft: true,
+    note: '殿ご回答（暫定・2026-11-29 Q-L）。殿は「②かな」と迷いのあるお答え。比較表で数字を見て違えば差し替え可。棚の「アフターローション」（①）との同一性は実データで確認。①③④⑤は結んでいません。ウトエトのローションはこの1点のみ（クリーム BR2／OX とは別商品）' },
 ];
 
 // 新の商品名 → 対応表の1行。旧は candidates（東京理美容の商品）から拾う。拾えないものは黙って落とさず R6／R7 で要確認にする。
@@ -3289,9 +3298,11 @@ function mappingUteetEvaluate(entry, newFound, candidates) {
   if (entry.note) notes.push(entry.note);
   // warnRe: 結ばないが気になる旧（コスメカールの2剤）。当たったら勝手に結ばず要確認にして名前を出す
   const warn = entry.warnRe ? candidates.filter(c => entry.warnRe.test(normalizeReferenceName(c.name))) : [];
-  if (warn.length) { reasons.push('R1'); warn.forEach(c => notes.push(`旧コスメカールの2剤らしい商品「${c.name}」があります。結んでいません（殿に確認）`)); }
+  const warnOwn = warn.filter(c => !olds.some(o => o.id === c.id)); // 結んだ旧自身は警告しない
+  if (warnOwn.length) { if (!entry.warnSoft) reasons.push('R1'); warnOwn.forEach(c => notes.push(`別候補らしい旧「${c.name}」があります。結んでいません（殿に確認）`)); }
+  if (entry.showOldNames && olds.length) notes.push(`結んだ旧（容量違いは合算）: ${olds.map(c => c.name).join('／')}`);
   missing.forEach(o => notes.push(`店の対応表の旧「${o.label}」に当たる商品がアプリ内に見つかりません（表記を確かめてください）`));
-  return { olds, judge: reasons.length ? '要確認' : '確実', reasons, notes, basis: entry.basis || UTEET_LINEAGE_BASIS };
+  return { olds, judge: reasons.length ? '要確認' : '確実', reasons, notes, basis: entry.basis || UTEET_LINEAGE_BASIS, provisional: !!entry.provisional };
 }
 function mappingUteetLookup(newName) {
   const n = normalizeReferenceName(newName);
@@ -3433,7 +3444,7 @@ function buildMappingTable(products, vendors, orderHistory, now) {
       if (entry) {
         const ev = mappingUteetEvaluate(entry, true, tokyoP);
         rows.push(mk('③④', p.name, newP, ev.olds.map(oldRef), ev.judge, ev.reasons, ev.notes, ['quoline', 'cosme', 'utet'],
-          { sortKey: [2, UTEET_LINEAGE_TABLE.indexOf(entry), 0], basis: ev.basis }));
+          { sortKey: [2, UTEET_LINEAGE_TABLE.indexOf(entry), 0], basis: ev.basis, provisional: ev.provisional }));
       } else rows.push(mk('③④', p.name, newP, [], '要確認', ['R2', 'R5'], [], ['quoline', 'cosme', 'utet'], { sortKey: [2, 99, 0] }));
     }
   });
@@ -3691,7 +3702,7 @@ function compareProvisionalPred(table, products) {
   };
   ((table && table.certain) || []).forEach(r => { // 要確認（pending）・newP.id が無い行は使わない
     if (r.judge !== '確実' || !r.newP || !r.newP.id) return;
-    (r.olds || []).forEach(o => add(r.newP.id, o.id, '確実', r.system));
+    (r.olds || []).forEach(o => add(r.newP.id, o.id, r.provisional ? '殿ご回答（暫定）' : '確実', r.system));
   });
   (products || []).forEach(p => {
     const m = p.demandMeta;
