@@ -3024,9 +3024,9 @@ const P2B_ENABLED = true;
 //   ・月間を『min(A,B)（最後の1回を除く）』へ戻す → P2B_MONTHLY_SIMPLE を false にする
 //   ・トエルの目標を3週間分へ戻す → P2B_TARGET_DAYS_BY_GROUP.toel を 21 にする
 //   ・トエルでも DB の最低在庫（昔の seed の値）を下限に使う → P2B_TOEL_IGNORE_DB_MIN を false にする
-//   ・トエル以外の移行商品も1か月分にする → P2B_TARGET_DAYS_BY_GROUP.other を 30 にする（下限の扱いは変わらない）
+//   ・トエル以外の移行商品（ウトエト・仕入先だけ変えた同一品・オキシ等）を3週間分へ戻す → P2B_TARGET_DAYS_BY_GROUP.other を 21 にする（下限の扱いは変わらない）
 const P2B_MONTHLY_SIMPLE = true; // true: 月間＝合計÷月数（最初の発注〜今日・窓は180日＝最大約6か月）
-const P2B_TARGET_DAYS_BY_GROUP = { toel: 30, other: 21 }; // 目標の日数（トエル=1か月分・その他=3週間分）
+const P2B_TARGET_DAYS_BY_GROUP = { toel: 30, other: 30 }; // 目標の日数（結び付けのある移行商品＝1か月分。結び付けのない商品はこの定数を使わない）
 const P2B_TOEL_IGNORE_DB_MIN = true; // true: seed が最低在庫を書いていた色（isToelSeedManaged）は殿の手入力の最低在庫（lock.min）だけを下限にする。それ以外の色（NB/3・Te・Blue 等）は DB の最低在庫をそのまま下限に使う
 // MAPPING-PURE-BEGIN
 const MAPPING_WINDOW_DAYS = 180; // 設計書 §2 と同じ窓
@@ -4291,7 +4291,7 @@ function renderCompareModal() {
   let html = `<div style="background:rgba(255,193,7,0.12);border:1px solid var(--warning);border-radius:12px;padding:10px 12px;margin-bottom:10px;font-size:14px;font-weight:700;">${esc(compareTopNoticeText())}</div>
     <div style="font-size:13px;margin-bottom:8px;"><div style="font-weight:700;">計算のしかた</div>
       <div style="color:var(--text-sub);">新方式は、後継元（旧の商品）と本人の直近6か月の発注をまとめて、1か月に何本使っているかを出します。月間は「直近の発注の合計 ÷ 月数（最大6か月）」の簡単な平均です。発注が1回しかない商品は、今までの月間消費量を使います。</div>
-      <div style="color:var(--text-sub);margin-top:4px;">目標の在庫は、トエルは「1か月分」と「殿が手で入れた最低在庫」の多い方、そのほかの結び付け商品は「3週間分」と「最低在庫」の多い方です。推奨数は、目標の在庫から今の在庫（新品の数）を引いた数です。</div></div>
+      <div style="color:var(--text-sub);margin-top:4px;">目標の在庫は、結び付けのある商品は「1か月分」と「殿が手で入れた最低在庫」の多い方です。推奨数は、目標の在庫から今の在庫（新品の数）を引いた数です。</div></div>
     <div style="font-size:12px;color:var(--text-sub);margin-bottom:8px;">${esc('違う行の番号だけ将軍にお知らせください（例: 比較-ミツイ-A/10 は違う）')}</div>
     <div style="font-size:14px;font-weight:700;margin-bottom:8px;">${esc(`表示 ${t.counts.shown}件／結び付けあり ${t.counts.linked}件`)}</div>
     <div style="font-size:12px;color:var(--text-sub);margin-bottom:8px;">${esc(`${COMPARE_EXCLUDE_NOTE}の商材 ${t.counts.excluded}件は切替が無いため、この比較表から外しています`)}`
