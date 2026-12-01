@@ -3012,6 +3012,15 @@ function getOldVendorReference(targetProduct) {
 // P2b ゴーライブのスイッチ（1か所）。true: 発注カゴの推奨数に比較表の『新方式』の数を使う（結び付けを持つ商品だけ・DBには書かない）／トエルの色の seed を止める。
 // false にして push すると、推奨数・seed・発注カゴは完全に旧方式へ戻る（即戻し手順）。docs/inventory_successor_demand_design.md §11
 const P2B_ENABLED = true;
+// 月間・目標の調整（P2B_ENABLED が true のときだけ効く。false なら従来どおり）。docs/inventory_successor_demand_design.md §12.6 §13.6
+// 戻し手順（それぞれ1か所の変更で即戻る）:
+//   ・月間を『min(A,B)（最後の1回を除く）』へ戻す → P2B_MONTHLY_SIMPLE を false にする
+//   ・トエルの目標を3週間分へ戻す → P2B_TARGET_DAYS_BY_GROUP.toel を 21 にする
+//   ・トエルでも DB の最低在庫（昔の seed の値）を下限に使う → P2B_TOEL_IGNORE_DB_MIN を false にする
+//   ・トエル以外の移行商品も1か月分にする → P2B_TARGET_DAYS_BY_GROUP.other を 30 にする（下限の扱いは変わらない）
+const P2B_MONTHLY_SIMPLE = true; // true: 月間＝合計÷月数（最初の発注〜今日・窓は180日＝最大約6か月）
+const P2B_TARGET_DAYS_BY_GROUP = { toel: 30, other: 21 }; // 目標の日数（トエル=1か月分・その他=3週間分）
+const P2B_TOEL_IGNORE_DB_MIN = true; // true: トエルは殿の手入力の最低在庫（lock.min）だけを下限にする
 // MAPPING-PURE-BEGIN
 const MAPPING_WINDOW_DAYS = 180; // 設計書 §2 と同じ窓
 // 殿ご教示 2026-11-22: 下記すべての系統を「確実」として扱う（M=ミント等のメーカー色名との食い違いは注記のみ）
@@ -3788,7 +3797,8 @@ function compareLineageRows(ids, products, vendors, orderHistory, predMap, now) 
 }
 
 // §12.3 月間消費量。events は日付順の { t(ms), q }
-function compareMonthly(events, now) {
+function compareMonthly(events, now, opts) {
+  const simple = opts && typeof opts.simple === 'boolean' ? opts.simple : (P2B_ENABLED && P2B_MONTHLY_SIMPLE);
   const n = events.length;
   if (n < 2) return { insufficient: true, n };
   const sumQ = events.reduce((a, e) => a + e.q, 0);
@@ -3797,17 +3807,18 @@ function compareMonthly(events, now) {
   const denomB = Math.max(1, (now.getTime() - t1) / COMPARE_MONTH_MS);
   const A = (sumQ - events[n - 1].q) / denomA;
   const B = sumQ / denomB;
-  return { insufficient: false, n, sumQ, A, B, denomA, denomB, t1, tn, monthly: Math.round(Math.min(A, B) * 10) / 10 };
+  return { insufficient: false, n, sumQ, A, B, denomA, denomB, t1, tn, simple, monthly: Math.round((simple ? B : Math.min(A, B)) * 10) / 10 };
 }
 
 // §12.4 今の推奨数。generateOrderRecommendations と同じ計算を1商品ずつ返す（DATA・orderCart には触れない）
-function compareRecommend(p, vendors, orderHistory, now, monthly) {
+function compareRecommend(p, vendors, orderHistory, now, monthly, opts) {
   const vendor = (vendors || []).find(v => v.id === p.vendorId);
   const leadDays = vendor?.leadTimeDays || 7;
-  const minStock = p.minStock || 0;
+  const days = opts && opts.days ? opts.days : 21; // 既定は今までの3週間分
+  const minStock = opts && opts.ignoreDbMin ? 0 : (p.minStock || 0);
   const seasonal = p.seasonalFactor || 1;
   const daily = monthly * seasonal / 30;
-  const weeks = Math.ceil(daily * 21);
+  const weeks = Math.ceil(daily * days);
   const target = Math.max(minStock, weeks);
   const raw = target - p.stock;
   let rec = raw > 0 ? raw : 0;
@@ -3817,27 +3828,33 @@ function compareRecommend(p, vendors, orderHistory, now, monthly) {
     recentOrder = (orderHistory || []).some(h => h.productId === p.id && new Date(h.date) >= cutoff);
     if (recentOrder) rec = 0; // 現行と同じ: リードタイム内の直近発注で推奨を0にする
   }
-  return { minStock, monthly, seasonal, weeks, target, stock: p.stock, raw, rec, recentOrder, leadDays };
+  return { minStock, monthly, seasonal, weeks, days, target, stock: p.stock, raw, rec, recentOrder, leadDays };
 }
 function compareCurrentRecommendation(p, vendors, orderHistory, now) {
   return compareRecommend(p, vendors, orderHistory, now, p.monthlyConsumption || 0);
 }
 
 // §12.3 新方式の推奨数。ctx = { products, vendors, orderHistory, predMap, source, now }
-function compareNewRecommendation(p, ctx) {
+// opts.legacy=true: 修正前（HEAD 063770a）の新方式（min(A,B)・21日・DB の最低在庫が下限）をそのまま再現する（比較表の『修正前』表示用）。既定＝修正後。
+function compareNewRecommendation(p, ctx, opts) {
+  const legacy = !!(opts && opts.legacy) || !P2B_ENABLED;
   const cur = compareCurrentRecommendation(p, ctx.vendors, ctx.orderHistory, ctx.now);
   const lineage = compareLineage(p.id, ctx.predMap, COMPARE_LINEAGE_DEPTH);
   if (lineage.length < 2) { // 結び付けなし: 新方式を計算せず現行と同じ値
     return Object.assign({ mode: 'none', lineage, items: [], missingIds: ctx.missing && ctx.missing.get(p.id) ? [...ctx.missing.get(p.id)] : [], events: 0, copyDropped: 0, lowFreq: false, cur }, cur);
   }
   const lr = compareLineageRows(lineage, ctx.products, ctx.vendors, ctx.orderHistory, ctx.predMap, ctx.now);
-  const mo = compareMonthly(lr.events, ctx.now);
+  const mo = compareMonthly(lr.events, ctx.now, { simple: legacy ? false : P2B_MONTHLY_SIMPLE });
   const lock = !!(p.demandMeta && !p.demandMeta.foreign && p.demandMeta.lock && p.demandMeta.lock.monthly);
+  const myVendor = (ctx.vendors || []).find(v => v.id === p.vendorId);
+  const isToelP = !!(myVendor && myVendor.name === 'ミツイ' && isToelProduct(p));
+  const lockMin = !!(p.demandMeta && !p.demandMeta.foreign && p.demandMeta.lock && p.demandMeta.lock.min);
+  const recOpts = legacy ? { days: 21, ignoreDbMin: false } : { days: P2B_TARGET_DAYS_BY_GROUP[isToelP ? 'toel' : 'other'] || 21, ignoreDbMin: isToelP && P2B_TOEL_IGNORE_DB_MIN && !lockMin };
   let mode; let monthly;
   if (lock) { mode = 'locked'; monthly = cur.monthly; } // 殿の手入力固定を優先（発注1回以下でも『履歴不足』と出さない）
   else if (mo.insufficient) { mode = 'insufficient'; monthly = cur.monthly; }
   else { mode = 'auto'; monthly = mo.monthly; }
-  const rec = compareRecommend(p, ctx.vendors, ctx.orderHistory, ctx.now, monthly);
+  const rec = compareRecommend(p, ctx.vendors, ctx.orderHistory, ctx.now, monthly, recOpts);
   const pMap = new Map((ctx.products || []).map(x => [x.id, x]));
   const vname = id => (ctx.vendors || []).find(v => v.id === id)?.name || '';
   const srcOf = id => { const s = ctx.source && ctx.source.get(p.id) && ctx.source.get(p.id).get(id); return s ? [...s] : []; };
@@ -3859,7 +3876,7 @@ function compareNewRecommendation(p, ctx) {
   const sinceLast = n >= 1 ? (ctx.now.getTime() - lr.events[n - 1].t) / 86400000 : null;
   const L = COMPARE_LOW_FREQ;
   const lowFreq = n < L.minEvents || (avgInterval !== null && avgInterval >= L.intervalDays) || (sinceLast !== null && sinceLast >= L.sinceLastDays) || monthly < L.monthly;
-  return Object.assign({ mode, lineage, items, missingIds, events: n, avgInterval, sinceLast, copyDropped: lr.copyDropped, lowFreq, mo, cur }, rec);
+  return Object.assign({ mode, lineage, items, missingIds, group: isToelP ? 'toel' : 'other', lockMin, dbMinStock: p.minStock || 0, events: n, avgInterval, sinceLast, copyDropped: lr.copyDropped, lowFreq, mo, cur }, rec);
 }
 
 // §12.5 根拠の文字列（画面側で esc する）。戻り値 { text, detail: [..] }（旧が4つ以上のときは detail に全部並べる）
@@ -3877,8 +3894,10 @@ function compareBasisText(nw) {
   if (olds.length <= 3) olds.forEach(it => parts.push(oldLine(it)));
   else { parts.push(`旧${olds.length}商材 合計 月${f1(olds.reduce((a, it) => a + it.share, 0))}本`); olds.forEach(it => detail.push(oldLine(it))); }
   parts.push(self && self.count ? `新 ${self.name} ${f1(self.sinceMonths)}か月分` : `新 ${self ? self.name : ''} 発注なし`);
-  let text = parts.join('＋') + ` → 合計 月${f1(nw.monthly)}本` + (nw.seasonal !== 1 ? `・季節×${nw.seasonal}` : '')
-    + ` → 3週間分 ${nw.weeks}本・最低在庫 ${nw.minStock} → 目標 ${nw.target}`;
+  const daysLabel = nw.days === 30 ? '1か月分' : (nw.days === 21 || !nw.days ? '3週間分' : `${nw.days}日分`);
+  const minTxt = nw.group === 'toel' && nw.lockMin ? `${nw.minStock}（手入力）` : (nw.group === 'toel' && nw.minStock === 0 && nw.dbMinStock > 0 ? 'なし（手入力なし）' : String(nw.minStock));
+  let text = parts.join('＋') + ` → 合計 月${f1(nw.monthly)}本` + (nw.mo && nw.mo.simple ? '（合計÷月数）' : '') + (nw.seasonal !== 1 ? `・季節×${nw.seasonal}` : '')
+    + ` → ${daysLabel} ${nw.weeks}本・最低在庫 ${minTxt} → 目標 ${nw.target}`;
   if (nw.minStock > 0 && nw.minStock > nw.weeks) text += `・最低在庫 ${nw.minStock} で下支え`;
   if (nw.copyDropped > 0) text += `・フジシンへの複製分 ${nw.copyDropped}件は1回だけ数えた`;
   return { text, detail };
@@ -3956,12 +3975,13 @@ function buildCompareTable(products, vendors, orderHistory, now) {
     const isToel = !!(vendor && vendor.name === 'ミツイ' && isToelProduct(p));
     const isUteto = !!(vendor && String(vendor.name).includes('ラボラボ') && !String(p.name).includes('ナシード')); // §12.13 ウトエト（ナシードは含めない）
     const linked = nw.lineage.length > 1;
+    const before = linked && P2B_ENABLED ? compareNewRecommendation(p, ctx, { legacy: true }) : null; // 修正前（HEAD 063770a の新方式）。表示だけに使う
     const myRefs = refs.get(p.id) || [];
     // §12.12 ② 未設定: 仮の結び付けがなく、東京でなく、旧として使われていない（トエルは全色出すので旧として使われていても対象）
     const unlinked = !linked && !vs.tokyo.has(p.vendorId) && (isToel || isUteto || !usedAsOld.has(p.id));
     const row = {
       p, vendorName: vendor ? vendor.name : '', vendorShort: vendor ? (vendor.shortName || vendor.name) : '',
-      cur, nw, diff: nw.rec - cur.rec, linked, unlinked, isToel, isUteto, manual,
+      cur, nw, before, diff: nw.rec - cur.rec, linked, unlinked, isToel, isUteto, manual,
       has5: !!(prov.systems.get(p.id) && prov.systems.get(p.id).has('⑤')),
     };
     if (!linked && !unlinked && !isToel && !isUteto) { oldSide++; all.push(Object.assign(row, { bucket: null, tags: [], rowId: ridMap.get(p.id) })); return; }
@@ -4225,6 +4245,17 @@ function compareHeadLineText(cur, nw) {
 function compareTopNoticeText() {
   return P2B_ENABLED ? '発注カゴは新方式の数を使っています（比較表の「新方式」と同じ数）' : 'これは試算です。発注には使われません。今の推奨数は変わりません。';
 }
+// 修正前（月間 min(A,B)・3週間分・DB の最低在庫）と修正後を見比べる1行（読み取り専用）
+function compareBeforeLineText(r) {
+  const b = r && r.before; const nw = r && r.nw;
+  if (!b || !nw) return '';
+  const f1 = x => (Math.round(x * 10) / 10).toFixed(1);
+  return `修正前 月${f1(b.monthly)}本・推奨 ${b.rec}個 → 修正後 月${f1(nw.monthly)}本・推奨 ${nw.rec}個`;
+}
+function compareBeforeLineHtml(r) {
+  const t = compareBeforeLineText(r);
+  return t ? `<div class="cmp-before" style="font-size:11px;color:var(--text-sub);margin-top:2px;">${esc(t)}</div>` : '';
+}
 function compareCardHtml(r) {
   const neg = r.diff < 0;
   const diffTxt = r.diff > 0 ? `+${r.diff}` : String(r.diff);
@@ -4237,6 +4268,7 @@ function compareCardHtml(r) {
     <div style="margin-top:4px;font-weight:700;">${esc(compareHeadLineText(r.cur.rec, r.nw.rec))} <span style="color:${diffColor};">（差 ${esc(diffTxt)}）</span></div>
     <div style="margin-top:2px;color:var(--text-sub);">目標 今 ${r.cur.target} → 新 ${r.nw.target}／在庫 ${esc(r.p.stock)}／最低在庫 ${r.cur.minStock}</div>
     <div style="margin-top:4px;">根拠: ${esc(r.basis.text)}</div>
+    ${compareBeforeLineHtml(r)}
     ${r.oldsLine ? `<div style="font-size:12px;margin-top:2px;">${esc(r.oldsLine)}</div>` : ''}
     ${detail}
     ${(r.unlinkedReasons || []).map(u => `<div style="font-size:12px;color:var(--warning);margin-top:2px;">つながり未設定: ${esc(u)}</div>`).join('')}
@@ -4251,8 +4283,8 @@ function renderCompareModal() {
   const t = buildCompareTable(DATA.products, DATA.vendors, DATA.orderHistory, new Date());
   let html = `<div style="background:rgba(255,193,7,0.12);border:1px solid var(--warning);border-radius:12px;padding:10px 12px;margin-bottom:10px;font-size:14px;font-weight:700;">${esc(compareTopNoticeText())}</div>
     <div style="font-size:13px;margin-bottom:8px;"><div style="font-weight:700;">計算のしかた</div>
-      <div style="color:var(--text-sub);">新方式は、後継元（旧の商品）と本人の直近6か月の発注をまとめて、1か月に何本使っているかを出します。最後の1回はまだ使い切っていない分として除き、最後の発注から間が空いているときは少なめに見ます。発注が1回しかない商品は、今までの月間消費量を使います。</div>
-      <div style="color:var(--text-sub);margin-top:4px;">目標の在庫は「3週間分」と「殿が決めた最低在庫」の多い方です。推奨数は、目標の在庫から今の在庫（新品の数）を引いた数です。</div></div>
+      <div style="color:var(--text-sub);">新方式は、後継元（旧の商品）と本人の直近6か月の発注をまとめて、1か月に何本使っているかを出します。月間は「直近の発注の合計 ÷ 月数（最大6か月）」の簡単な平均です。発注が1回しかない商品は、今までの月間消費量を使います。</div>
+      <div style="color:var(--text-sub);margin-top:4px;">目標の在庫は、トエルは「1か月分」と「殿が手で入れた最低在庫」の多い方、そのほかの結び付け商品は「3週間分」と「最低在庫」の多い方です。推奨数は、目標の在庫から今の在庫（新品の数）を引いた数です。</div></div>
     <div style="font-size:12px;color:var(--text-sub);margin-bottom:8px;">${esc('違う行の番号だけ将軍にお知らせください（例: 比較-ミツイ-A/10 は違う）')}</div>
     <div style="font-size:14px;font-weight:700;margin-bottom:8px;">${esc(`表示 ${t.counts.shown}件／結び付けあり ${t.counts.linked}件`)}</div>
     <div style="font-size:12px;color:var(--text-sub);margin-bottom:8px;">${esc(`${COMPARE_EXCLUDE_NOTE}の商材 ${t.counts.excluded}件は切替が無いため、この比較表から外しています`)}`
