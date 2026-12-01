@@ -2939,6 +2939,13 @@ function getToelReferenceIdentity(product) {
   return match ? { family, level: Number(match[1]) } : null;
 }
 
+// seed（seedBlankToelReferenceValues / getOldVendorReference）が最低在庫を毎回書いていた色か。getOldVendorReference の mapping-missing 条件の裏返し。
+function isToelSeedManaged(product) {
+  if (!!toelReferenceSourceToTarget[getToelProductCode(product)]) return true;
+  const id = getToelReferenceIdentity(product);
+  return !!(id && id.family in toelReferenceColorFamilies);
+}
+
 function getSourceColorIdentity(name, family) {
   const normalized = normalizeReferenceName(name);
   const aliases = toelReferenceColorFamilies[family] || [];
@@ -3020,7 +3027,7 @@ const P2B_ENABLED = true;
 //   ・トエル以外の移行商品も1か月分にする → P2B_TARGET_DAYS_BY_GROUP.other を 30 にする（下限の扱いは変わらない）
 const P2B_MONTHLY_SIMPLE = true; // true: 月間＝合計÷月数（最初の発注〜今日・窓は180日＝最大約6か月）
 const P2B_TARGET_DAYS_BY_GROUP = { toel: 30, other: 21 }; // 目標の日数（トエル=1か月分・その他=3週間分）
-const P2B_TOEL_IGNORE_DB_MIN = true; // true: トエルは殿の手入力の最低在庫（lock.min）だけを下限にする
+const P2B_TOEL_IGNORE_DB_MIN = true; // true: seed が最低在庫を書いていた色（isToelSeedManaged）は殿の手入力の最低在庫（lock.min）だけを下限にする。それ以外の色（NB/3・Te・Blue 等）は DB の最低在庫をそのまま下限に使う
 // MAPPING-PURE-BEGIN
 const MAPPING_WINDOW_DAYS = 180; // 設計書 §2 と同じ窓
 // 殿ご教示 2026-11-22: 下記すべての系統を「確実」として扱う（M=ミント等のメーカー色名との食い違いは注記のみ）
@@ -3849,7 +3856,7 @@ function compareNewRecommendation(p, ctx, opts) {
   const myVendor = (ctx.vendors || []).find(v => v.id === p.vendorId);
   const isToelP = !!(myVendor && myVendor.name === 'ミツイ' && isToelProduct(p));
   const lockMin = !!(p.demandMeta && !p.demandMeta.foreign && p.demandMeta.lock && p.demandMeta.lock.min);
-  const recOpts = legacy ? { days: 21, ignoreDbMin: false } : { days: P2B_TARGET_DAYS_BY_GROUP[isToelP ? 'toel' : 'other'] || 21, ignoreDbMin: isToelP && P2B_TOEL_IGNORE_DB_MIN && !lockMin };
+  const recOpts = legacy ? { days: 21, ignoreDbMin: false } : { days: P2B_TARGET_DAYS_BY_GROUP[isToelP ? 'toel' : 'other'] || 21, ignoreDbMin: isToelP && P2B_TOEL_IGNORE_DB_MIN && !lockMin && isToelSeedManaged(p) };
   let mode; let monthly;
   if (lock) { mode = 'locked'; monthly = cur.monthly; } // 殿の手入力固定を優先（発注1回以下でも『履歴不足』と出さない）
   else if (mo.insufficient) { mode = 'insufficient'; monthly = cur.monthly; }
