@@ -3832,10 +3832,10 @@ function compareMonthly(events, now, opts) {
   return { insufficient: false, n, sumQ, A, B, denomA, denomB, t1, tn, simple, monthly: Math.round((simple ? B : Math.min(A, B)) * 10) / 10 };
 }
 
-// 新商品【自身】の直近の完了した3暦月（JST）の平均。ownEvents は同日合算後の { t, q }（日付順）。純粋関数。
-// eligible: 最初の発注日が3暦月の初日以前、かつ3暦月の合計>0。それ以外は eligible=false（従来の計算へ）
-function compareOwn3m(ownEvents, now) {
-  const evs = ownEvents || [];
+// 直近の完了した3暦月（JST）の平均。evs は系譜（旧＋新商品自身）の同日合算後の { t, q }（日付順）。純粋関数。
+// eligible: 新商品【自身】の最初の発注日（opts.firstOwnT。省略時は evs の先頭）が3暦月の初日以前、かつ3暦月の合計>0。それ以外は eligible=false（従来の計算へ）
+function compareOwn3m(lineageEvents, now, opts) {
+  const evs = lineageEvents || [];
   const j = new Date(now.getTime() + 9 * 3600000); // JST の暦を UTC フィールドで読む
   const y = j.getUTCFullYear(); const m0 = j.getUTCMonth();
   const starts = []; const labels = [];
@@ -3844,8 +3844,8 @@ function compareOwn3m(ownEvents, now) {
   const months = labels.map((label, i) => ({ label, q: 0 }));
   evs.forEach(e => { for (let i = 0; i < 3; i++) if (e.t >= starts[i] && e.t < starts[i + 1]) months[i].q += e.q; });
   const sum = months.reduce((a, x) => a + x.q, 0);
-  const first = evs.length ? Math.min.apply(null, evs.map(e => e.t)) : null;
-  const eligible = first !== null && first < starts[0] + 86400000 && sum > 0;
+  const first = opts && opts.firstOwnT !== undefined ? opts.firstOwnT : (evs.length ? Math.min.apply(null, evs.map(e => e.t)) : null);
+  const eligible = first !== null && first !== undefined && first < starts[0] + 86400000 && sum > 0;
   return { eligible, sum, months, monthly: eligible ? Math.round(sum / 3 * 10) / 10 : null };
 }
 
@@ -3889,10 +3889,10 @@ function compareNewRecommendation(p, ctx, opts) {
   const isToelP = !!(myVendor && myVendor.name === 'ミツイ' && isToelProduct(p));
   const lockMin = !!(p.demandMeta && !p.demandMeta.foreign && p.demandMeta.lock && p.demandMeta.lock.min);
   const recOpts = legacy ? { days: 21, ignoreDbMin: false } : { days: P2B_TARGET_DAYS_BY_GROUP[isToelP ? 'toel' : 'other'] || 21, ignoreDbMin: isToelP && P2B_TOEL_IGNORE_DB_MIN && !lockMin && isToelSeedManaged(p) };
-  const own3m = !legacy && P2B_OWN3M ? compareOwn3m(lr.eventsById && lr.eventsById.get(p.id), ctx.now) : null;
+  const own3m = !legacy && P2B_OWN3M ? compareOwn3m(lr.events, ctx.now, { firstOwnT: (() => { const oe = lr.eventsById && lr.eventsById.get(p.id); return oe && oe.length ? oe[0].t : null; })() }) : null;
   let mode; let monthly;
   if (lock) { mode = 'locked'; monthly = cur.monthly; } // 殿の手入力固定を優先（発注1回以下でも『履歴不足』と出さない）
-  else if (own3m && own3m.eligible) { mode = 'own3m'; monthly = own3m.monthly; } // 自身の直近3暦月の平均（旧は月間に使わない）
+  else if (own3m && own3m.eligible) { mode = 'own3m'; monthly = own3m.monthly; } // 直近3暦月の平均（旧＋自身の発注。適格は自身の最初の発注日で判定）
   else if (mo.insufficient) { mode = 'insufficient'; monthly = cur.monthly; }
   else { mode = 'auto'; monthly = mo.monthly; }
   const rec = compareRecommend(p, ctx.vendors, ctx.orderHistory, ctx.now, monthly, recOpts);
@@ -3939,10 +3939,10 @@ function compareBasisText(nw) {
   const minTxt = nw.group === 'toel' && nw.lockMin ? `${nw.minStock}（手入力）` : (nw.group === 'toel' && nw.minStock === 0 && nw.dbMinStock > 0 ? 'なし（手入力なし）' : String(nw.minStock));
   if (nw.mode === 'own3m') {
     const o = nw.own3m;
-    let t3 = `この商品自身の直近3か月 平均${f1(nw.monthly)}本（${o.months.map(x => x.label + x.q).join('・')}）` + (nw.seasonal !== 1 ? `・季節×${nw.seasonal}` : '')
+    let t3 = `直近3か月（旧＋この商品） 平均${f1(nw.monthly)}本（${o.months.map(x => x.label + x.q).join('・')}）` + (nw.seasonal !== 1 ? `・季節×${nw.seasonal}` : '')
       + ` → ${daysLabel} ${nw.weeks}本・最低在庫 ${minTxt} → 目標 ${nw.target}`;
     if (nw.minStock > 0 && nw.minStock > nw.weeks) t3 += `・最低在庫 ${nw.minStock} で下支え`;
-    return { text: t3 + '（旧は月間に使っていません）', detail: [] };
+    return { text: t3, detail: [] };
   }
   let text = parts.join('＋') + ` → 合計 月${f1(nw.monthly)}本` + (nw.mo && nw.mo.simple ? '（合計÷月数）' : '') + (nw.seasonal !== 1 ? `・季節×${nw.seasonal}` : '')
     + ` → ${daysLabel} ${nw.weeks}本・最低在庫 ${minTxt} → 目標 ${nw.target}`;
@@ -4298,7 +4298,7 @@ function compareBeforeLineText(r) {
   const b = r && r.before; const nw = r && r.nw;
   if (!b || !nw) return '';
   const f1 = x => (Math.round(x * 10) / 10).toFixed(1);
-  return `修正前 月${f1(b.monthly)}本・推奨 ${b.rec}個 → 修正後 月${f1(nw.monthly)}本・推奨 ${nw.rec}個`;
+  return `12/01の修正前の計算 月${f1(b.monthly)}本・推奨 ${b.rec}個 → 今の計算 月${f1(nw.monthly)}本・推奨 ${nw.rec}個`;
 }
 function compareBeforeLineHtml(r) {
   const t = compareBeforeLineText(r);
