@@ -3026,6 +3026,8 @@ const P2B_ENABLED = true;
 //   ・トエルでも DB の最低在庫（昔の seed の値）を下限に使う → P2B_TOEL_IGNORE_DB_MIN を false にする
 //   ・トエル以外の移行商品（ウトエト・仕入先だけ変えた同一品・オキシ等）を3週間分へ戻す → P2B_TARGET_DAYS_BY_GROUP.other を 21 にする（下限の扱いは変わらない）
 const P2B_MONTHLY_SIMPLE = true; // true: 月間＝合計÷月数（最初の発注〜今日・窓は180日＝最大約6か月）
+// 移行商品の月間を『新商品自身の直近3暦月の平均』にする（自身の履歴が3か月分以上あるときだけ）。戻し手順: false にすると現行（合計÷月数）へ完全に戻る。
+const P2B_OWN3M = true;
 const P2B_TARGET_DAYS_BY_GROUP = { toel: 30, other: 30 }; // 目標の日数（結び付けのある移行商品＝1か月分。結び付けのない商品はこの定数を使わない）
 const P2B_TOEL_IGNORE_DB_MIN = true; // true: seed が最低在庫を書いていた色（isToelSeedManaged）は殿の手入力の最低在庫（lock.min）だけを下限にする。それ以外の色（NB/3・Te・Blue 等）は DB の最低在庫をそのまま下限に使う
 // MAPPING-PURE-BEGIN
@@ -3800,7 +3802,20 @@ function compareLineageRows(ids, products, vendors, orderHistory, predMap, now) 
     days.set(key, ev);
   });
   const events = [...days.values()].sort((x, y) => x.t - y.t);
-  return { events, copyDropped: rawCount - rows.length, perProduct: per };
+  // own3m 用: 商品ごとの同日合算（窓なし・今日まで）。重複除外後の行を使う
+  const ownDays = new Map();
+  rows.forEach(h => {
+    const t = new Date(h.date).getTime();
+    if (!Number.isFinite(t) || t > nowMs) return;
+    const m = ownDays.get(h.productId) || new Map();
+    const key = toJSTDateKey(new Date(t));
+    const ev = m.get(key) || { t, q: 0 };
+    ev.q += Number(h.quantity) || 0; ev.t = Math.min(ev.t, t);
+    m.set(key, ev); ownDays.set(h.productId, m);
+  });
+  const eventsById = new Map();
+  ownDays.forEach((m, id) => eventsById.set(id, [...m.values()].sort((x, y) => x.t - y.t)));
+  return { events, copyDropped: rawCount - rows.length, perProduct: per, eventsById };
 }
 
 // §12.3 月間消費量。events は日付順の { t(ms), q }
@@ -3815,6 +3830,23 @@ function compareMonthly(events, now, opts) {
   const A = (sumQ - events[n - 1].q) / denomA;
   const B = sumQ / denomB;
   return { insufficient: false, n, sumQ, A, B, denomA, denomB, t1, tn, simple, monthly: Math.round((simple ? B : Math.min(A, B)) * 10) / 10 };
+}
+
+// 新商品【自身】の直近の完了した3暦月（JST）の平均。ownEvents は同日合算後の { t, q }（日付順）。純粋関数。
+// eligible: 最初の発注日が3暦月の初日以前、かつ3暦月の合計>0。それ以外は eligible=false（従来の計算へ）
+function compareOwn3m(ownEvents, now) {
+  const evs = ownEvents || [];
+  const j = new Date(now.getTime() + 9 * 3600000); // JST の暦を UTC フィールドで読む
+  const y = j.getUTCFullYear(); const m0 = j.getUTCMonth();
+  const starts = []; const labels = [];
+  for (let k = 3; k >= 1; k--) { const d = new Date(Date.UTC(y, m0 - k, 1)); starts.push(d.getTime() - 9 * 3600000); labels.push((d.getUTCMonth() + 1) + '月'); }
+  starts.push(Date.UTC(y, m0, 1) - 9 * 3600000); // 当月の初日（含めない）
+  const months = labels.map((label, i) => ({ label, q: 0 }));
+  evs.forEach(e => { for (let i = 0; i < 3; i++) if (e.t >= starts[i] && e.t < starts[i + 1]) months[i].q += e.q; });
+  const sum = months.reduce((a, x) => a + x.q, 0);
+  const first = evs.length ? Math.min.apply(null, evs.map(e => e.t)) : null;
+  const eligible = first !== null && first < starts[0] + 86400000 && sum > 0;
+  return { eligible, sum, months, monthly: eligible ? Math.round(sum / 3 * 10) / 10 : null };
 }
 
 // §12.4 今の推奨数。generateOrderRecommendations と同じ計算を1商品ずつ返す（DATA・orderCart には触れない）
@@ -3857,8 +3889,10 @@ function compareNewRecommendation(p, ctx, opts) {
   const isToelP = !!(myVendor && myVendor.name === 'ミツイ' && isToelProduct(p));
   const lockMin = !!(p.demandMeta && !p.demandMeta.foreign && p.demandMeta.lock && p.demandMeta.lock.min);
   const recOpts = legacy ? { days: 21, ignoreDbMin: false } : { days: P2B_TARGET_DAYS_BY_GROUP[isToelP ? 'toel' : 'other'] || 21, ignoreDbMin: isToelP && P2B_TOEL_IGNORE_DB_MIN && !lockMin && isToelSeedManaged(p) };
+  const own3m = !legacy && P2B_OWN3M ? compareOwn3m(lr.eventsById && lr.eventsById.get(p.id), ctx.now) : null;
   let mode; let monthly;
   if (lock) { mode = 'locked'; monthly = cur.monthly; } // 殿の手入力固定を優先（発注1回以下でも『履歴不足』と出さない）
+  else if (own3m && own3m.eligible) { mode = 'own3m'; monthly = own3m.monthly; } // 自身の直近3暦月の平均（旧は月間に使わない）
   else if (mo.insufficient) { mode = 'insufficient'; monthly = cur.monthly; }
   else { mode = 'auto'; monthly = mo.monthly; }
   const rec = compareRecommend(p, ctx.vendors, ctx.orderHistory, ctx.now, monthly, recOpts);
@@ -3883,7 +3917,7 @@ function compareNewRecommendation(p, ctx, opts) {
   const sinceLast = n >= 1 ? (ctx.now.getTime() - lr.events[n - 1].t) / 86400000 : null;
   const L = COMPARE_LOW_FREQ;
   const lowFreq = n < L.minEvents || (avgInterval !== null && avgInterval >= L.intervalDays) || (sinceLast !== null && sinceLast >= L.sinceLastDays) || monthly < L.monthly;
-  return Object.assign({ mode, lineage, items, missingIds, group: isToelP ? 'toel' : 'other', lockMin, dbMinStock: p.minStock || 0, events: n, avgInterval, sinceLast, copyDropped: lr.copyDropped, lowFreq, mo, cur }, rec);
+  return Object.assign({ mode, lineage, items, missingIds, group: isToelP ? 'toel' : 'other', lockMin, dbMinStock: p.minStock || 0, events: n, avgInterval, sinceLast, copyDropped: lr.copyDropped, lowFreq, mo, cur, own3m }, rec);
 }
 
 // §12.5 根拠の文字列（画面側で esc する）。戻り値 { text, detail: [..] }（旧が4つ以上のときは detail に全部並べる）
@@ -3903,6 +3937,13 @@ function compareBasisText(nw) {
   parts.push(self && self.count ? `新 ${self.name} ${f1(self.sinceMonths)}か月分` : `新 ${self ? self.name : ''} 発注なし`);
   const daysLabel = nw.days === 30 ? '1か月分' : (nw.days === 21 || !nw.days ? '3週間分' : `${nw.days}日分`);
   const minTxt = nw.group === 'toel' && nw.lockMin ? `${nw.minStock}（手入力）` : (nw.group === 'toel' && nw.minStock === 0 && nw.dbMinStock > 0 ? 'なし（手入力なし）' : String(nw.minStock));
+  if (nw.mode === 'own3m') {
+    const o = nw.own3m;
+    let t3 = `この商品自身の直近3か月 平均${f1(nw.monthly)}本（${o.months.map(x => x.label + x.q).join('・')}）` + (nw.seasonal !== 1 ? `・季節×${nw.seasonal}` : '')
+      + ` → ${daysLabel} ${nw.weeks}本・最低在庫 ${minTxt} → 目標 ${nw.target}`;
+    if (nw.minStock > 0 && nw.minStock > nw.weeks) t3 += `・最低在庫 ${nw.minStock} で下支え`;
+    return { text: t3 + '（旧は月間に使っていません）', detail: [] };
+  }
   let text = parts.join('＋') + ` → 合計 月${f1(nw.monthly)}本` + (nw.mo && nw.mo.simple ? '（合計÷月数）' : '') + (nw.seasonal !== 1 ? `・季節×${nw.seasonal}` : '')
     + ` → ${daysLabel} ${nw.weeks}本・最低在庫 ${minTxt} → 目標 ${nw.target}`;
   if (nw.minStock > 0 && nw.minStock > nw.weeks) text += `・最低在庫 ${nw.minStock} で下支え`;
@@ -3997,7 +4038,7 @@ function buildCompareTable(products, vendors, orderHistory, now) {
     const notes = [];
     if (manual) notes.push('手入力リンク（殿が設定済み）');
     if (cls.floorWarn) notes.push('下限なし注意: 最低在庫が0で、新方式でも目標が0です。最低在庫を入れていただく候補です');
-    if (nw.mode === 'auto' && nw.lowFreq) notes.push(`低頻度: 発注${nw.events}回・平均間隔${nw.avgInterval === null ? '―' : Math.round(nw.avgInterval) + '日'}・最後の発注${nw.sinceLast === null ? '―' : Math.round(nw.sinceLast) + '日前'}・月${(Math.round(nw.monthly * 10) / 10).toFixed(1)}本`);
+    if ((nw.mode === 'auto' || nw.mode === 'own3m') && nw.lowFreq) notes.push(`低頻度: 発注${nw.events}回・平均間隔${nw.avgInterval === null ? '―' : Math.round(nw.avgInterval) + '日'}・最後の発注${nw.sinceLast === null ? '―' : Math.round(nw.sinceLast) + '日前'}・月${(Math.round(nw.monthly * 10) / 10).toFixed(1)}本`);
     if (cur.recentOrder || nw.recentOrder) notes.push(`リードタイム（${cur.leadDays}日）以内に発注済みのため、推奨は今も新も0にしています（現行と同じ扱い）`);
     // 対応表の行番号（新として・旧として・手入力）
     const mapRefs = myRefs.map(r => `${r.rowId}（${r.kind === '新' ? r.judge : r.kind === '旧' ? '旧として' : r.kind === '新のみ' ? '⑤新のみ' : '旧のみ'}）`);
