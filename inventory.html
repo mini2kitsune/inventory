@@ -508,7 +508,7 @@
       <input class="form-input" id="addStock" type="number" value="0" min="0">
     </div>
     <div class="form-group">
-      <label class="form-label">最低在庫数（この数を下回ると発注推奨）</label>
+      <label class="form-label">いつも置いておきたい本数（この数を下回ると発注推奨）</label>
       <input class="form-input" id="addMinStock" type="number" value="1" min="0">
     </div>
     <div style="display:flex;gap:8px;margin-top:8px;">
@@ -524,7 +524,7 @@
     <h2>商品設定 <button class="modal-close" onclick="closeModal('editProduct')">&times;</button></h2>
     <div id="editProductName" style="font-size:18px;font-weight:700;margin-bottom:16px;"></div>
     <div class="form-group">
-      <label class="form-label">最低在庫数（この数を下回ると発注推奨）</label>
+      <label class="form-label">いつも置いておきたい本数（この数を下回ると発注推奨）</label>
       <input class="form-input" id="editMinStock" type="number" min="0">
     </div>
     <div class="form-group">
@@ -1926,7 +1926,7 @@ function renderStockView(el) {
           <div class="product-name">${productNameHtml(p.name)}</div>
           <div class="product-meta">
             <span class="product-stock">在庫: ${stock}</span>
-            <span>最低: ${p.minStock || 0}</span>
+            <span>いつも置いておきたい本数: ${p.minStock || 0}</span>
             ${avgInfo ? `<span>${avgInfo}</span>` : ''}
           </div>
         </div>
@@ -2019,7 +2019,7 @@ function renderOrderView(el) {
           <div class="order-info">
             <span>¥${(item.product.price || 0).toLocaleString()}</span>
             <span>現在庫: ${item.product.stock}</span>
-            <span>最低: ${item.product.minStock || 0}</span>
+            <span>いつも置いておきたい本数: ${item.product.minStock || 0}</span>
           </div>
           ${p2bCardLineHtml(item)}
           <div style="display:flex;align-items:center;justify-content:space-between;margin-top:10px;">
@@ -2531,6 +2531,12 @@ function generateOrderRecommendations() {
     if (p.active === false || DATA.vendors.find(v => v.id === p.vendorId)?.isActive === false) return;
     const pl = p2bPlan && p2bPlan.get(p.id);
     if (pl) { if (pl.rec > 0) orderCart.push({ productId: p.id, quantity: pl.rec, p2b: { rowId: pl.rowId, basis: pl.basisText, oldsLine: pl.oldsLine } }); return; } // 新方式（比較表の『新』と同じ数）
+    if (p2bPlan) { // 切替の無い『よく頼む商品』: 月間＝max(手入力, 直近6暦月平均)・目標1か月分。失敗したら旧方式（安全弁）
+      try {
+        const nm = buildNonMigratedPlan(p, DATA.vendors, DATA.orderHistory, now);
+        if (nm) { if (nm.rec > 0) orderCart.push({ productId: p.id, quantity: nm.rec, nm: { basis: nm.basis } }); return; }
+      } catch (e) { console.warn('nonmigrated plan failed; fallback to legacy', e); }
+    }
     const vendor = DATA.vendors.find(v => v.id === p.vendorId);
     const leadDays = vendor?.leadTimeDays || 7;
     const minStock = p.minStock || 0;
@@ -3028,6 +3034,12 @@ const P2B_ENABLED = true;
 const P2B_MONTHLY_SIMPLE = true; // true: 月間＝合計÷月数（最初の発注〜今日・窓は180日＝最大約6か月）
 // 移行商品の月間を『新商品自身の直近3暦月の平均』にする（自身の履歴が3か月分以上あるときだけ）。戻し手順: false にすると現行（合計÷月数）へ完全に戻る。
 const P2B_OWN3M = true;
+// 切替の無い商品（発注カゴで P2b の plan に入らない商品）のうち『よく頼む商品』（直近6暦月のうち3か月以上で発注あり）は、
+// 月間＝max(殿の手入力の月間, 直近6暦月の平均)・目標＝max(殿の手入力の最低在庫, ceil(月間×季節係数×NONMIGRATED_TARGET_DAYS/30))。
+// 戻し手順: NONMIGRATED_MAX_ENABLED を false にすると現行（手入力の月間・3週間分）へ完全に戻る。日数だけ戻すなら NONMIGRATED_TARGET_DAYS を 21 にする。P2B_ENABLED が false のときも無効。
+const NONMIGRATED_MAX_ENABLED = true;
+const NONMIGRATED_TARGET_DAYS = 30;
+const NONMIGRATED_FREQUENT_MIN_MONTHS = 3; // 6暦月のうち発注のある月がこの数以上なら『よく頼む商品』
 const P2B_TARGET_DAYS_BY_GROUP = { toel: 30, other: 30 }; // 目標の日数（結び付けのある移行商品＝1か月分。結び付けのない商品はこの定数を使わない）
 const P2B_TOEL_IGNORE_DB_MIN = true; // true: seed が最低在庫を書いていた色（isToelSeedManaged）は殿の手入力の最低在庫（lock.min）だけを下限にする。それ以外の色（NB/3・Te・Blue 等）は DB の最低在庫をそのまま下限に使う
 // MAPPING-PURE-BEGIN
@@ -3651,7 +3663,7 @@ const COMPARE_LINEAGE_DEPTH = 3;
 const COMPARE_BIG_DIFF = 2; // 『差が大きい』＝推奨の差がこの個数以上（軍師提案 Q-H・殿の確認待ち。変えるのはここ1か所）。0↔1個以上の変化・減る場合は別に拾う
 const COMPARE_LOW_FREQ = { minEvents: 3, intervalDays: 45, sinceLastDays: 60, monthly: 1.0 }; // 設計書 §7 P2a-5 枠2 (b)
 const COMPARE_BUCKETS = [
-  { key: 'low', title: '切らせない低頻度の商材で減るもの（下限なし注意を含む）', note: 'たまにしか頼まないが、無いと困る商材。新方式で目標が減る／最低在庫が0のままのものを、必ず1件ずつ確かめてください。' },
+  { key: 'low', title: '切らせない低頻度の商材で減るもの（下限なし注意を含む）', note: 'たまにしか頼まないが、無いと困る商材。新方式で目標が減る／いつも置いておきたい本数が0のままのものを、必ず1件ずつ確かめてください。' },
   { key: 'big', title: '差が大きい・減るもの', note: `推奨の差が${COMPARE_BIG_DIFF}個以上、推奨が0個↔1個以上に変わる、または推奨が減るもの。` },
   { key: 'unlinked', title: 'つながり未設定', note: '後継元（旧）が未設定の商品です。新方式は計算せず今の計算のままなので、今＝新です。対応表で要確認のもの・⑤新のみ・トエル・直近180日に発注のある商品はカードで、それ以外は名前の箱に全部並べます。' },
   { key: 'toel', title: 'トエル全色（結び付けのある色）', note: '結び付けのある色です。未設定の色は「つながり未設定」の枠に出しています（この2つを合わせて全色）。' },
@@ -3940,13 +3952,13 @@ function compareBasisText(nw) {
   if (nw.mode === 'own3m') {
     const o = nw.own3m;
     let t3 = `直近3か月（旧＋この商品） 平均${f1(nw.monthly)}本（${o.months.map(x => x.label + x.q).join('・')}）` + (nw.seasonal !== 1 ? `・季節×${nw.seasonal}` : '')
-      + ` → ${daysLabel} ${nw.weeks}本・最低在庫 ${minTxt} → 目標 ${nw.target}`;
-    if (nw.minStock > 0 && nw.minStock > nw.weeks) t3 += `・最低在庫 ${nw.minStock} で下支え`;
+      + ` → ${daysLabel} ${nw.weeks}本・いつも置いておきたい本数 ${minTxt} → 目標 ${nw.target}`;
+    if (nw.minStock > 0 && nw.minStock > nw.weeks) t3 += `・いつも置いておきたい本数 ${nw.minStock} で下支え`;
     return { text: t3, detail: [] };
   }
   let text = parts.join('＋') + ` → 合計 月${f1(nw.monthly)}本` + (nw.mo && nw.mo.simple ? '（合計÷月数）' : '') + (nw.seasonal !== 1 ? `・季節×${nw.seasonal}` : '')
-    + ` → ${daysLabel} ${nw.weeks}本・最低在庫 ${minTxt} → 目標 ${nw.target}`;
-  if (nw.minStock > 0 && nw.minStock > nw.weeks) text += `・最低在庫 ${nw.minStock} で下支え`;
+    + ` → ${daysLabel} ${nw.weeks}本・いつも置いておきたい本数 ${minTxt} → 目標 ${nw.target}`;
+  if (nw.minStock > 0 && nw.minStock > nw.weeks) text += `・いつも置いておきたい本数 ${nw.minStock} で下支え`;
   if (nw.copyDropped > 0) text += `・フジシンへの複製分 ${nw.copyDropped}件は1回だけ数えた`;
   return { text, detail };
 }
@@ -4037,7 +4049,7 @@ function buildCompareTable(products, vendors, orderHistory, now) {
     const basis = compareBasisText(nw);
     const notes = [];
     if (manual) notes.push('手入力リンク（殿が設定済み）');
-    if (cls.floorWarn) notes.push('下限なし注意: 最低在庫が0で、新方式でも目標が0です。最低在庫を入れていただく候補です');
+    if (cls.floorWarn) notes.push('下限なし注意: いつも置いておきたい本数が0で、新方式でも目標が0です。いつも置いておきたい本数を入れていただく候補です');
     if ((nw.mode === 'auto' || nw.mode === 'own3m') && nw.lowFreq) notes.push(`低頻度: 発注${nw.events}回・平均間隔${nw.avgInterval === null ? '―' : Math.round(nw.avgInterval) + '日'}・最後の発注${nw.sinceLast === null ? '―' : Math.round(nw.sinceLast) + '日前'}・月${(Math.round(nw.monthly * 10) / 10).toFixed(1)}本`);
     if (cur.recentOrder || nw.recentOrder) notes.push(`リードタイム（${cur.leadDays}日）以内に発注済みのため、推奨は今も新も0にしています（現行と同じ扱い）`);
     // 対応表の行番号（新として・旧として・手入力）
@@ -4111,6 +4123,63 @@ function buildP2bPlan(products, vendors, orderHistory, now) {
     plan.set(r.p.id, { rec: r.nw.rec, target: r.nw.target, monthly: r.nw.monthly, mode: r.nw.mode, rowId: r.rowId, basisText: compareBasisText(r.nw).text, oldsLine: compareOldsLine(r.nw) });
   })));
   return plan;
+}
+
+// 直近の完了した6暦月（JST・当月を除く）の発注。同日の発注は合算してから月に入れる。純粋関数（読み取りのみ）。
+// frequent: 6暦月のうち発注（数量>0）のある月が NONMIGRATED_FREQUENT_MIN_MONTHS 以上（直近3か月では判定しない）
+function compareFrequentOrder(productId, orderHistory, now) {
+  const j = new Date(now.getTime() + 9 * 3600000); // JST の暦を UTC フィールドで読む
+  const y = j.getUTCFullYear(); const m0 = j.getUTCMonth();
+  const starts = []; const months = [];
+  for (let k = 6; k >= 1; k--) { const d = new Date(Date.UTC(y, m0 - k, 1)); starts.push(d.getTime() - 9 * 3600000); months.push({ label: (d.getUTCMonth() + 1) + '月', q: 0 }); }
+  starts.push(Date.UTC(y, m0, 1) - 9 * 3600000); // 当月の初日（含めない）
+  const days = new Map();
+  (orderHistory || []).forEach(h => {
+    if (h.productId !== productId) return;
+    const t = new Date(h.date).getTime();
+    if (!Number.isFinite(t)) return;
+    const key = toJSTDateKey(new Date(t));
+    const ev = days.get(key) || { t, q: 0 };
+    ev.q += Number(h.quantity) || 0; ev.t = Math.min(ev.t, t);
+    days.set(key, ev);
+  });
+  days.forEach(e => { for (let i = 0; i < 6; i++) if (e.t >= starts[i] && e.t < starts[i + 1]) months[i].q += e.q; });
+  const sum6 = months.reduce((a, x) => a + x.q, 0);
+  const monthsWithOrders = months.filter(x => x.q > 0).length;
+  return { frequent: monthsWithOrders >= NONMIGRATED_FREQUENT_MIN_MONTHS, monthsWithOrders, months, sum6, avg6: Math.round(sum6 / 6 * 10) / 10 };
+}
+// 切替の無い商品1件の月間・目標・推奨数（読み取りのみ）。無効（フラグ off）は null＝現行のまま。
+//   ・『よく頼む商品』（6暦月中3か月以上）: 月間＝max(手入力, 6暦月平均)・目標＝max(いつも置いておきたい本数, ceil(月間×季節係数×日数/30))
+//   ・『たまに頼む商品』（6暦月中2か月以下）: 目標＝いつも置いておきたい本数（p.minStock）そのまま。月間は使わない。在庫がそれより少ないときだけ、その本数まで補充
+function buildNonMigratedPlan(p, vendors, orderHistory, now) {
+  if (!P2B_ENABLED || !NONMIGRATED_MAX_ENABLED) return null;
+  const fo = compareFrequentOrder(p.id, orderHistory, now);
+  const manual = p.monthlyConsumption || 0;
+  const days = NONMIGRATED_TARGET_DAYS;
+  const vendor = (vendors || []).find(v => v.id === p.vendorId);
+  const leadDays = vendor?.leadTimeDays || 7;
+  const minStock = p.minStock || 0;
+  const seasonal = p.seasonalFactor || 1;
+  const monthly = fo.frequent ? Math.max(manual, fo.avg6) : null;
+  const weeks = fo.frequent ? Math.ceil(Math.round(monthly * seasonal * days / 30 * 1e6) / 1e6) : null; // 浮動小数の誤差で1本多くならないよう丸めてから切り上げ
+  const target = fo.frequent ? Math.max(minStock, weeks) : minStock;
+  const raw = target - p.stock;
+  let rec = raw > 0 ? raw : 0;
+  if (raw > 0) {
+    const cutoff = new Date(now.getTime() - leadDays * 24 * 60 * 60 * 1000);
+    if ((orderHistory || []).some(h => h.productId === p.id && new Date(h.date) >= cutoff)) rec = 0; // 現行と同じ: リードタイム内の直近発注で推奨を0にする
+  }
+  const f1 = x => (Math.round(x * 10) / 10).toFixed(1);
+  let basis;
+  if (fo.frequent) {
+    const monthsText = fo.months.map(x => `${x.label}${x.q}`).join('・');
+    const pick = manual >= fo.avg6 ? '手入力が大きいので手入力のまま' : '実績平均が大きいので実績平均';
+    const dayText = days === 30 ? '1か月分' : `${days}日分`;
+    basis = `手入力 月${f1(manual)}／実績平均 月${f1(fo.avg6)}（直近6か月 ${monthsText}）→ 大きい方 月${f1(monthly)}（${pick}）→ ${dayText} ${weeks}本・いつも置いておきたい本数 ${minStock} → 目標 ${target}`;
+  } else {
+    basis = `置いておきたい本数で管理（置いておきたい本数 ${minStock}・在庫 ${p.stock} → 発注 ${rec}）`;
+  }
+  return { kind: fo.frequent ? 'frequent' : 'occasional', monthly, rec, target, weeks, minStock, days, basis, fo };
 }
 // COMPARE-PURE-END
 
@@ -4282,7 +4351,10 @@ window.addEventListener('hashchange', maybeOpenMappingFromHash);
 // P2b: 発注カードの1行（p2b がある＝新方式のカードだけ。旧方式のカードは空文字）。すべて esc を通す
 function p2bCardLineHtml(item) {
   const b = item && item.p2b;
-  if (!b) return '';
+  if (!b) { // 切替の無い『よく頼む商品』の根拠（同じ場所・同じ小さな補足文字）
+    const nm = item && item.nm;
+    return nm && nm.basis ? `<div class="p2b-line nm-line" style="font-size:11px;color:var(--text-sub);margin-top:4px;overflow-wrap:anywhere;word-break:break-all;">${esc(`切替なし・根拠: ${nm.basis}`)}</div>` : '';
+  }
   const old = b.oldsLine ? `／${b.oldsLine}` : '';
   return `<div class="p2b-line" style="font-size:11px;color:var(--text-sub);margin-top:4px;overflow-wrap:anywhere;word-break:break-all;">${esc(`新方式（比較表 ${b.rowId} と同じ数）・根拠: ${b.basis}${old}`)}</div>`;
 }
@@ -4314,7 +4386,7 @@ function compareCardHtml(r) {
   return `<div style="background:var(--surface2);border-radius:12px;padding:10px 12px;margin-bottom:8px;font-size:13px;">
     <div><span style="display:inline-block;background:rgba(108,99,255,0.25);border-radius:8px;padding:1px 8px;font-size:12px;margin-right:6px;">${esc(r.rowId)}</span>${productNameHtml(r.p.name)}（${esc(r.vendorName)}）${tags}</div>
     <div style="margin-top:4px;font-weight:700;">${esc(compareHeadLineText(r.cur.rec, r.nw.rec))} <span style="color:${diffColor};">（差 ${esc(diffTxt)}）</span></div>
-    <div style="margin-top:2px;color:var(--text-sub);">目標 今 ${r.cur.target} → 新 ${r.nw.target}／在庫 ${esc(r.p.stock)}／最低在庫 ${r.cur.minStock}</div>
+    <div style="margin-top:2px;color:var(--text-sub);">目標 今 ${r.cur.target} → 新 ${r.nw.target}／在庫 ${esc(r.p.stock)}／いつも置いておきたい本数 ${r.cur.minStock}</div>
     <div style="margin-top:4px;">根拠: ${esc(r.basis.text)}</div>
     ${compareBeforeLineHtml(r)}
     ${r.oldsLine ? `<div style="font-size:12px;margin-top:2px;">${esc(r.oldsLine)}</div>` : ''}
@@ -4332,7 +4404,7 @@ function renderCompareModal() {
   let html = `<div style="background:rgba(255,193,7,0.12);border:1px solid var(--warning);border-radius:12px;padding:10px 12px;margin-bottom:10px;font-size:14px;font-weight:700;">${esc(compareTopNoticeText())}</div>
     <div style="font-size:13px;margin-bottom:8px;"><div style="font-weight:700;">計算のしかた</div>
       <div style="color:var(--text-sub);">新方式は、後継元（旧の商品）と本人の直近6か月の発注をまとめて、1か月に何本使っているかを出します。月間は「直近の発注の合計 ÷ 月数（最大6か月）」の簡単な平均です。発注が1回しかない商品は、今までの月間消費量を使います。</div>
-      <div style="color:var(--text-sub);margin-top:4px;">目標の在庫は、結び付けのある商品は「1か月分」と「殿が手で入れた最低在庫」の多い方です。推奨数は、目標の在庫から今の在庫（新品の数）を引いた数です。</div></div>
+      <div style="color:var(--text-sub);margin-top:4px;">目標の在庫は、結び付けのある商品は「1か月分」と「殿が手で入れたいつも置いておきたい本数」の多い方です。推奨数は、目標の在庫から今の在庫（新品の数）を引いた数です。</div></div>
     <div style="font-size:12px;color:var(--text-sub);margin-bottom:8px;">${esc('違う行の番号だけ将軍にお知らせください（例: 比較-ミツイ-A/10 は違う）')}</div>
     <div style="font-size:14px;font-weight:700;margin-bottom:8px;">${esc(`表示 ${t.counts.shown}件／結び付けあり ${t.counts.linked}件`)}</div>
     <div style="font-size:12px;color:var(--text-sub);margin-bottom:8px;">${esc(`${COMPARE_EXCLUDE_NOTE}の商材 ${t.counts.excluded}件は切替が無いため、この比較表から外しています`)}`
@@ -4420,7 +4492,7 @@ async function seedBlankToelReferenceValues() {
     }
   }
   saveData(DATA);
-  if (applied > 0) showToast(`色番別の平均月間消費量と最低在庫数を${applied}商品に反映しました`);
+  if (applied > 0) showToast(`色番別の平均月間消費量といつも置いておきたい本数を${applied}商品に反映しました`);
   else if (failures > 0) showToast(`トエル商品の数値更新に${failures}件失敗しました。商品詳細で状態を確認してください`);
   return applied;
 }
@@ -4535,7 +4607,7 @@ function openProductEdit(id) {
       && Math.abs(Number(p.monthlyConsumption) - reference.monthlyPerProduct) < 0.05;
     const sourceNames = reference.sourceNames?.length ? `（${reference.sourceNames.join('、')}）` : '';
     const referenceMinimum = Math.max(1, Math.ceil(reference.monthlyPerProduct));
-    refStat.textContent = `対応: ${reference.mappingLabel}。参照元${reference.productCount}商品${sourceNames}の直近${reference.effectiveMonths ?? 6}か月合計${reference.quantity}個 / 月平均${reference.monthlyPerProduct.toFixed(1)}個 / 最低在庫${referenceMinimum}個${referenceApplied ? '（商品に反映済み）' : ''}`;
+    refStat.textContent = `対応: ${reference.mappingLabel}。参照元${reference.productCount}商品${sourceNames}の直近${reference.effectiveMonths ?? 6}か月合計${reference.quantity}個 / 月平均${reference.monthlyPerProduct.toFixed(1)}個 / いつも置いておきたい本数${referenceMinimum}個${referenceApplied ? '（商品に反映済み）' : ''}`;
     refBtn.style.display = referenceApplied ? 'none' : '';
   } else if (isToelAtMitsui) {
     const referenceStatus = {
