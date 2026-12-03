@@ -3080,7 +3080,7 @@ const MAPPING_OLD_FAMILIES = {
 const MAPPING_LEVELLESS_FAMILIES = ['LT', 'BLUE']; // 明度なしでも系統として扱える（オレンジは明度が無ければ結べないので含めない）
 const MAPPING_FAMILY_ORDER = ['A', 'N', 'M', 'MT', 'V', 'P', 'R', 'LT', 'TE', 'BLUE'];
 const MAPPING_FAMILY_LABEL = { A: 'アッシュ', N: 'ナチュラル', V: 'バイオレット', P: 'ピンク', R: 'レッド', MT: 'グレイ', M: 'マット', LT: 'ライトナー', TE: 'オレンジ', BLUE: 'ブルー' };
-const MAPPING_SYSTEM_ORDER = ['①', '②', '③④', '⑤', '他'];
+const MAPPING_SYSTEM_ORDER = ['①', '②', '③④', '⑥', '⑤', '他'];
 const MAPPING_QUOLINE_PATTERN = /クオライン|コスメ|プリズム|アフターローション|アジャスト/;
 const MAPPING_SOURCES = {
   toel: { label: 'トエル 色番体系', url: 'https://www.beautygarage.jp/p/247482' },
@@ -3349,6 +3349,22 @@ function mappingUteetLookup(newName) {
   return UTEET_LINEAGE_TABLE.find(e => e.newRe.test(n)) || null;
 }
 
+// ---- ⑥ ヴィラロドラ 5CB・7CB・9CB ← フジシン『シーディル』s5-CN・s7-CN・s9-CN（殿ご教示 2026-12-03・確実）----
+// 旧: 仕入先フジシンの商品で名前に s5-CN／s7-CN／s9-CN（NFKC・大文字化後。ハイフン・長音・空白のゆれを許容。『AS5-CN』『S15-CN』には当てない）。シーディルは非表示（is_active=false）でも履歴の後継元として使う。
+// 新: ブランドがヴィラロドラ（仕入先名または商品名に『ヴィラ』『VILLA』『ビラロドラ』）で、商品名に 5CB／7CB／9CB（前が数字・英字・小数点、後ろが英数字なら当てない＝『15CB』『75CB』『5.5CB』『5CBX』は除外）。
+// 同じ数字の旧が複数あれば合算（既存の規則）。新が無ければ行を作らない。旧が無ければ行を作らない（『新のみ』扱いは既存の⑤だけ）。オキシ5.5%（OX 5.5）は CB を含まず旧も無いので結ばれない。
+// 比較表の除外（ヴィラロドラ）は『対応表の確実行は除外の例外』（compareTable の exKeep）に乗るので、この行が確実で出れば3品は比較表に出る。ヴィラロドラのその他の商品は従来どおり除外のまま。
+// VILLA_LODOLA_LINEAGE_ENABLED を false にするとこの行は作らない（即戻し）。
+const VILLA_LODOLA_LINEAGE_ENABLED = true;
+const VILLA_LODOLA_BASIS = '殿ご教示（12/03・シーディル→ヴィラロドラ）2026-12-03';
+const VILLA_LODOLA_BRAND_RE = /ヴィラ|ビラロドラ|VILLA/;
+const VILLA_LODOLA_LINEAGE = [5, 7, 9].map(n => ({
+  key: `${n}CB`,
+  newRe: new RegExp('(?:^|[^0-9A-Z.])' + n + '\\s*CB(?![A-Z0-9])'),
+  oldRe: new RegExp('(?:^|[^0-9A-Z])S\\s*' + n + '\\s*[-\u2010-\u2015\u2212\u30fc\uff70_]?\\s*CN(?![A-Z0-9])'),
+  note: `旧フジシンのシーディル s${n}-CN → ヴィラロドラ ${n}CB`,
+}));
+
 function buildMappingTable(products, vendors, orderHistory, now) {
   products = products || []; vendors = vendors || [];
   const rawHistoryLen = (orderHistory || []).length;
@@ -3496,6 +3512,21 @@ function buildMappingTable(products, vendors, orderHistory, now) {
     rows.push(mk('③④', entry.key, { id: null, name: `${entry.key}（アプリ内に該当商品なし）`, vendorName: 'ラボラボ' }, ev.olds.map(oldRef), '要確認', ev.reasons, ev.notes, ['quoline', 'cosme', 'utet'],
       { sortKey: [2, i, 0], basis: ev.basis }));
   });
+
+  // ⑥ ヴィラロドラ 5CB・7CB・9CB ← フジシンのシーディル s5/s7/s9-CN（殿ご教示 2026-12-03・確実）
+  if (VILLA_LODOLA_LINEAGE_ENABLED) {
+    const fujiP = products.filter(p => fujiIds.has(p.vendorId));
+    VILLA_LODOLA_LINEAGE.forEach(e => {
+      const olds = fujiP.filter(o => e.oldRe.test(normalizeReferenceName(o.name)));
+      if (!olds.length) return;
+      products.filter(p => p.active !== false && !fujiIds.has(p.vendorId) && !tokyoIds.has(p.vendorId)
+        && VILLA_LODOLA_BRAND_RE.test(normalizeReferenceName(vname(p.vendorId) + ' ' + p.name))
+        && e.newRe.test(normalizeReferenceName(p.name))).forEach(p => {
+        rows.push(mk('⑥', p.name, { id: p.id, name: p.name, vendorName: vname(p.vendorId) }, olds.map(oldRef), '確実', [], [e.note], [],
+          { sortKey: [2.2, VILLA_LODOLA_LINEAGE.indexOf(e), 0], basis: VILLA_LODOLA_BASIS }));
+      });
+    });
+  }
 
   // 同じ旧商品が2つ以上の新の候補になっていれば R1（①②のみ）
   const useCount = new Map();
@@ -4281,6 +4312,7 @@ const MAPPING_SYSTEM_NOTES = {
   '①': '旧（東京理美容商会のカラー）→ トエル ファッション。殿ご教示（2026-11-22）の対応を、カタカナ表記・アルファベット表記の両方で拾っています。旧はアジアンカラーフェスと伺っていますが、アプリの旧商品名にブランド名は入っていません。',
   '②': '旧（フジシンの cc）→ トエル 白髪染め。殿は「ナンバースリー」とおっしゃっていましたが、コードはフジシン／東京理美容商会の cc 表記で照合しています。',
   '③④': 'ラボラボのウトエト。旧（アリミノのクオライン・コスメカール・アジャスト）→ 新（ナプラ）。殿の店の対応表（写真・2026-11-22）をそのまま反映しています。表にない2剤（クリーム・ローション）は候補を出していません。',
+  '⑥': 'ヴィラロドラ 5CB・7CB・9CB。旧はフジシンのシーディル s5-CN・s7-CN・s9-CN（非表示でも履歴は後継元として使います）。殿ご教示（2026-12-03）。オキシ5.5%は旧が無く対象外です。',
   '⑤': '東京理美容商会で頼んでいた同じ商品を、仕入先だけ変えてフジシン・ミツイで頼んでいるもの。名前の一致・類似で候補を出しています。',
   '他': '対応する旧が見つからない新商品（Be・e: 系、ナシード等）。',
 };
