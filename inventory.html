@@ -3038,8 +3038,9 @@ const P2B_OWN3M = true;
 // 月間＝max(殿の手入力の月間, 直近6暦月の平均)・目標＝max(殿の手入力の最低在庫, ceil(月間×季節係数×NONMIGRATED_TARGET_DAYS/30))。
 // 戻し手順: NONMIGRATED_MAX_ENABLED を false にすると現行（手入力の月間・3週間分）へ完全に戻る。日数だけ戻すなら NONMIGRATED_TARGET_DAYS を 21 にする。P2B_ENABLED が false のときも無効。
 const NONMIGRATED_MAX_ENABLED = true;
-const NONMIGRATED_TARGET_DAYS = 30;
+const NONMIGRATED_TARGET_DAYS = 21; // 暫定（殿の確認待ち）。殿が『切替の無い商品も1か月分でよい』と Yes なら 30 にする
 const NONMIGRATED_FREQUENT_MIN_MONTHS = 3; // 6暦月のうち発注のある月がこの数以上なら『よく頼む商品』
+const NONMIGRATED_FREQUENT_MIN_AVG = 1.0; // または 6暦月の平均がこの数以上（＝6か月で6本以上）でも『よく頼む商品』（まとめ買いを『たまに』に落とさない）
 const P2B_TARGET_DAYS_BY_GROUP = { toel: 30, other: 30 }; // 目標の日数（結び付けのある移行商品＝1か月分。結び付けのない商品はこの定数を使わない）
 const P2B_TOEL_IGNORE_DB_MIN = true; // true: seed が最低在庫を書いていた色（isToelSeedManaged）は殿の手入力の最低在庫（lock.min）だけを下限にする。それ以外の色（NB/3・Te・Blue 等）は DB の最低在庫をそのまま下限に使う
 // MAPPING-PURE-BEGIN
@@ -4126,7 +4127,7 @@ function buildP2bPlan(products, vendors, orderHistory, now) {
 }
 
 // 直近の完了した6暦月（JST・当月を除く）の発注。同日の発注は合算してから月に入れる。純粋関数（読み取りのみ）。
-// frequent: 6暦月のうち発注（数量>0）のある月が NONMIGRATED_FREQUENT_MIN_MONTHS 以上（直近3か月では判定しない）
+// frequent: 6暦月のうち発注（数量>0）のある月が NONMIGRATED_FREQUENT_MIN_MONTHS 以上、または 6暦月の平均が NONMIGRATED_FREQUENT_MIN_AVG 以上（直近3か月では判定しない）
 function compareFrequentOrder(productId, orderHistory, now) {
   const j = new Date(now.getTime() + 9 * 3600000); // JST の暦を UTC フィールドで読む
   const y = j.getUTCFullYear(); const m0 = j.getUTCMonth();
@@ -4146,15 +4147,16 @@ function compareFrequentOrder(productId, orderHistory, now) {
   days.forEach(e => { for (let i = 0; i < 6; i++) if (e.t >= starts[i] && e.t < starts[i + 1]) months[i].q += e.q; });
   const sum6 = months.reduce((a, x) => a + x.q, 0);
   const monthsWithOrders = months.filter(x => x.q > 0).length;
-  return { frequent: monthsWithOrders >= NONMIGRATED_FREQUENT_MIN_MONTHS, monthsWithOrders, months, sum6, avg6: Math.round(sum6 / 6 * 10) / 10 };
+  return { frequent: monthsWithOrders >= NONMIGRATED_FREQUENT_MIN_MONTHS || sum6 / 6 >= NONMIGRATED_FREQUENT_MIN_AVG, monthsWithOrders, months, sum6, avg6: Math.round(sum6 / 6 * 10) / 10 };
 }
 // 切替の無い商品1件の月間・目標・推奨数（読み取りのみ）。無効（フラグ off）は null＝現行のまま。
-//   ・『よく頼む商品』（6暦月中3か月以上）: 月間＝max(手入力, 6暦月平均)・目標＝max(いつも置いておきたい本数, ceil(月間×季節係数×日数/30))
-//   ・『たまに頼む商品』（6暦月中2か月以下）: 目標＝いつも置いておきたい本数（p.minStock）そのまま。月間は使わない。在庫がそれより少ないときだけ、その本数まで補充
+//   ・『よく頼む商品』（6暦月中3か月以上、または6暦月の平均が1本以上）: 月間＝max(手入力, 6暦月平均)・目標＝max(いつも置いておきたい本数, ceil(月間×季節係数×日数/30))
+//   ・『たまに頼む商品』（上記以外）: 目標＝いつも置いておきたい本数（p.minStock）そのまま。月間は使わない。在庫がそれより少ないときだけ、その本数まで補充
 function buildNonMigratedPlan(p, vendors, orderHistory, now) {
   if (!P2B_ENABLED || !NONMIGRATED_MAX_ENABLED) return null;
   const fo = compareFrequentOrder(p.id, orderHistory, now);
   const manual = p.monthlyConsumption || 0;
+  if (fo.monthsWithOrders === 0 && manual > 0) return null; // 6暦月に発注が無く手入力の月間がある商品は新しい規則に入れない（今の式のまま・殿の入力を消さない）
   const days = NONMIGRATED_TARGET_DAYS;
   const vendor = (vendors || []).find(v => v.id === p.vendorId);
   const leadDays = vendor?.leadTimeDays || 7;
