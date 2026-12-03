@@ -2544,7 +2544,7 @@ function generateOrderRecommendations() {
     const seasonal = p.seasonalFactor || 1;
     const daily = monthly * seasonal / 30;
 
-    const targetStock = Math.max(minStock, Math.ceil(daily * 21));
+    const targetStock = Math.max(minStock, Math.ceil(daily * TARGET_DAYS));
     const recommended = targetStock - p.stock;
 
     if (recommended > 0) {
@@ -3025,23 +3025,27 @@ function getOldVendorReference(targetProduct) {
 // P2b ゴーライブのスイッチ（1か所）。true: 発注カゴの推奨数に比較表の『新方式』の数を使う（結び付けを持つ商品だけ・DBには書かない）／トエルの色の seed を止める。
 // false にして push すると、推奨数・seed・発注カゴは完全に旧方式へ戻る（即戻し手順）。docs/inventory_successor_demand_design.md §11
 const P2B_ENABLED = true;
+// 殿の店の目標日数（1か月分）。将来は店ごとの設定値にできるよう1か所にまとめている。全商品（切替商品・切替の無いよく頼む商品・旧方式）がこの値を参照する。たまに頼む商品は日数を使わない（いつも置いておきたい本数まで補充）。
+const TARGET_DAYS = 30;
+// 12/01 修正前の計算（比較表の『12/01の修正前の計算』）の再現用。目標日数の設定（TARGET_DAYS）とは別。
+const LEGACY_COMPARE_DAYS = 21;
 // 月間・目標の調整（P2B_ENABLED が true のときだけ効く。false なら従来どおり）。docs/inventory_successor_demand_design.md §12.6 §13.6
 // 戻し手順（それぞれ1か所の変更で即戻る）:
 //   ・月間を『min(A,B)（最後の1回を除く）』へ戻す → P2B_MONTHLY_SIMPLE を false にする
-//   ・トエルの目標を3週間分へ戻す → P2B_TARGET_DAYS_BY_GROUP.toel を 21 にする
+//   ・全商品の目標日数を変える → TARGET_DAYS を変える（トエル・トエル以外・切替の無い商品・旧方式すべて連動）
+//   ・トエルだけ日数を変える → P2B_TARGET_DAYS_BY_GROUP.toel を直接数値にする
 //   ・トエルでも DB の最低在庫（昔の seed の値）を下限に使う → P2B_TOEL_IGNORE_DB_MIN を false にする
-//   ・トエル以外の移行商品（ウトエト・仕入先だけ変えた同一品・オキシ等）を3週間分へ戻す → P2B_TARGET_DAYS_BY_GROUP.other を 21 にする（下限の扱いは変わらない）
+//   ・トエル以外の移行商品（ウトエト・仕入先だけ変えた同一品・オキシ等）だけ日数を変える → P2B_TARGET_DAYS_BY_GROUP.other を直接数値にする（下限の扱いは変わらない）
 const P2B_MONTHLY_SIMPLE = true; // true: 月間＝合計÷月数（最初の発注〜今日・窓は180日＝最大約6か月）
 // 移行商品の月間を『新商品自身の直近3暦月の平均』にする（自身の履歴が3か月分以上あるときだけ）。戻し手順: false にすると現行（合計÷月数）へ完全に戻る。
 const P2B_OWN3M = true;
 // 切替の無い商品（発注カゴで P2b の plan に入らない商品）のうち『よく頼む商品』（直近6暦月のうち3か月以上で発注あり）は、
-// 月間＝max(殿の手入力の月間, 直近6暦月の平均)・目標＝max(殿の手入力の最低在庫, ceil(月間×季節係数×NONMIGRATED_TARGET_DAYS/30))。
-// 戻し手順: NONMIGRATED_MAX_ENABLED を false にすると現行（手入力の月間・3週間分）へ完全に戻る。日数だけ戻すなら NONMIGRATED_TARGET_DAYS を 21 にする。P2B_ENABLED が false のときも無効。
+// 月間＝max(殿の手入力の月間, 直近6暦月の平均)・目標＝max(殿の手入力の最低在庫, ceil(月間×季節係数×TARGET_DAYS/30))。
+// 戻し手順: NONMIGRATED_MAX_ENABLED を false にすると現行（手入力の月間・旧方式の式）へ完全に戻る。日数だけ変えるなら TARGET_DAYS（全商品共通）を変える。P2B_ENABLED が false のときも無効。
 const NONMIGRATED_MAX_ENABLED = true;
-const NONMIGRATED_TARGET_DAYS = 21; // 暫定（殿の確認待ち）。殿が『切替の無い商品も1か月分でよい』と Yes なら 30 にする
 const NONMIGRATED_FREQUENT_MIN_MONTHS = 3; // 6暦月のうち発注のある月がこの数以上なら『よく頼む商品』
 const NONMIGRATED_FREQUENT_MIN_AVG = 1.0; // または 6暦月の平均がこの数以上（＝6か月で6本以上）でも『よく頼む商品』（まとめ買いを『たまに』に落とさない）
-const P2B_TARGET_DAYS_BY_GROUP = { toel: 30, other: 30 }; // 目標の日数（結び付けのある移行商品＝1か月分。結び付けのない商品はこの定数を使わない）
+const P2B_TARGET_DAYS_BY_GROUP = { get toel() { return TARGET_DAYS; }, get other() { return TARGET_DAYS; } }; // 目標の日数（結び付けのある移行商品＝1か月分。結び付けのない商品はこの定数を使わない）
 const P2B_TOEL_IGNORE_DB_MIN = true; // true: seed が最低在庫を書いていた色（isToelSeedManaged）は殿の手入力の最低在庫（lock.min）だけを下限にする。それ以外の色（NB/3・Te・Blue 等）は DB の最低在庫をそのまま下限に使う
 // MAPPING-PURE-BEGIN
 const MAPPING_WINDOW_DAYS = 180; // 設計書 §2 と同じ窓
@@ -3897,7 +3901,7 @@ function compareOwn3m(lineageEvents, now, opts) {
 function compareRecommend(p, vendors, orderHistory, now, monthly, opts) {
   const vendor = (vendors || []).find(v => v.id === p.vendorId);
   const leadDays = vendor?.leadTimeDays || 7;
-  const days = opts && opts.days ? opts.days : 21; // 既定は今までの3週間分
+  const days = opts && opts.days ? opts.days : TARGET_DAYS; // 既定は全商品共通の目標日数
   const minStock = opts && opts.ignoreDbMin ? 0 : (p.minStock || 0);
   const seasonal = p.seasonalFactor || 1;
   const daily = monthly * seasonal / 30;
@@ -3932,7 +3936,7 @@ function compareNewRecommendation(p, ctx, opts) {
   const myVendor = (ctx.vendors || []).find(v => v.id === p.vendorId);
   const isToelP = !!(myVendor && myVendor.name === 'ミツイ' && isToelProduct(p));
   const lockMin = !!(p.demandMeta && !p.demandMeta.foreign && p.demandMeta.lock && p.demandMeta.lock.min);
-  const recOpts = legacy ? { days: 21, ignoreDbMin: false } : { days: P2B_TARGET_DAYS_BY_GROUP[isToelP ? 'toel' : 'other'] || 21, ignoreDbMin: isToelP && P2B_TOEL_IGNORE_DB_MIN && !lockMin && isToelSeedManaged(p) };
+  const recOpts = legacy ? { days: LEGACY_COMPARE_DAYS, ignoreDbMin: false } : { days: P2B_TARGET_DAYS_BY_GROUP[isToelP ? 'toel' : 'other'] || TARGET_DAYS, ignoreDbMin: isToelP && P2B_TOEL_IGNORE_DB_MIN && !lockMin && isToelSeedManaged(p) };
   const own3m = !legacy && P2B_OWN3M ? compareOwn3m(lr.events, ctx.now, { firstOwnT: (() => { const oe = lr.eventsById && lr.eventsById.get(p.id); return oe && oe.length ? oe[0].t : null; })() }) : null;
   let mode; let monthly;
   if (lock) { mode = 'locked'; monthly = cur.monthly; } // 殿の手入力固定を優先（発注1回以下でも『履歴不足』と出さない）
@@ -3964,6 +3968,13 @@ function compareNewRecommendation(p, ctx, opts) {
   return Object.assign({ mode, lineage, items, missingIds, group: isToelP ? 'toel' : 'other', lockMin, dbMinStock: p.minStock || 0, events: n, avgInterval, sinceLast, copyDropped: lr.copyDropped, lowFreq, mo, cur, own3m }, rec);
 }
 
+// 日数 → 『◯か月分／◯週間分／◯日分』（30の倍数は月、7の倍数は週、それ以外は日）。純粋関数
+function compareDaysLabel(d) {
+  if (d % 30 === 0) return `${d / 30}か月分`;
+  if (d % 7 === 0) return `${d / 7}週間分`;
+  return `${d}日分`;
+}
+
 // §12.5 根拠の文字列（画面側で esc する）。戻り値 { text, detail: [..] }（旧が4つ以上のときは detail に全部並べる）
 function compareBasisText(nw) {
   const f1 = x => (Math.round(x * 10) / 10).toFixed(1);
@@ -3979,7 +3990,7 @@ function compareBasisText(nw) {
   if (olds.length <= 3) olds.forEach(it => parts.push(oldLine(it)));
   else { parts.push(`旧${olds.length}商材 合計 月${f1(olds.reduce((a, it) => a + it.share, 0))}本`); olds.forEach(it => detail.push(oldLine(it))); }
   parts.push(self && self.count ? `新 ${self.name} ${f1(self.sinceMonths)}か月分` : `新 ${self ? self.name : ''} 発注なし`);
-  const daysLabel = nw.days === 30 ? '1か月分' : (nw.days === 21 || !nw.days ? '3週間分' : `${nw.days}日分`);
+  const daysLabel = compareDaysLabel(nw.days || TARGET_DAYS);
   const minTxt = nw.group === 'toel' && nw.lockMin ? `${nw.minStock}（手入力）` : (nw.group === 'toel' && nw.minStock === 0 && nw.dbMinStock > 0 ? 'なし（手入力なし）' : String(nw.minStock));
   if (nw.mode === 'own3m') {
     const o = nw.own3m;
@@ -4188,7 +4199,7 @@ function buildNonMigratedPlan(p, vendors, orderHistory, now) {
   const fo = compareFrequentOrder(p.id, orderHistory, now);
   const manual = p.monthlyConsumption || 0;
   if (fo.monthsWithOrders === 0 && manual > 0) return null; // 6暦月に発注が無く手入力の月間がある商品は新しい規則に入れない（今の式のまま・殿の入力を消さない）
-  const days = NONMIGRATED_TARGET_DAYS;
+  const days = TARGET_DAYS; // 全商品共通の目標日数
   const vendor = (vendors || []).find(v => v.id === p.vendorId);
   const leadDays = vendor?.leadTimeDays || 7;
   const minStock = p.minStock || 0;
@@ -4207,7 +4218,7 @@ function buildNonMigratedPlan(p, vendors, orderHistory, now) {
   if (fo.frequent) {
     const monthsText = fo.months.map(x => `${x.label}${x.q}`).join('・');
     const pick = manual >= fo.avg6 ? '手入力が大きいので手入力のまま' : '実績平均が大きいので実績平均';
-    const dayText = days === 30 ? '1か月分' : `${days}日分`;
+    const dayText = compareDaysLabel(days);
     basis = `手入力 月${f1(manual)}／実績平均 月${f1(fo.avg6)}（直近6か月 ${monthsText}）→ 大きい方 月${f1(monthly)}（${pick}）→ ${dayText} ${weeks}本・いつも置いておきたい本数 ${minStock} → 目標 ${target}`;
   } else {
     basis = `置いておきたい本数で管理（置いておきたい本数 ${minStock}・在庫 ${p.stock} → 発注 ${rec}）`;
@@ -4399,7 +4410,7 @@ function compareHeadLineText(cur, nw) {
 function compareTopNoticeText() {
   return P2B_ENABLED ? '発注カゴは新方式の数を使っています（比較表の「新方式」と同じ数）' : 'これは試算です。発注には使われません。今の推奨数は変わりません。';
 }
-// 修正前（月間 min(A,B)・3週間分・DB の最低在庫）と修正後を見比べる1行（読み取り専用）
+// 修正前（月間 min(A,B)・21日分・DB の最低在庫）と修正後を見比べる1行（読み取り専用）
 function compareBeforeLineText(r) {
   const b = r && r.before; const nw = r && r.nw;
   if (!b || !nw) return '';
@@ -4438,7 +4449,7 @@ function renderCompareModal() {
   let html = `<div style="background:rgba(255,193,7,0.12);border:1px solid var(--warning);border-radius:12px;padding:10px 12px;margin-bottom:10px;font-size:14px;font-weight:700;">${esc(compareTopNoticeText())}</div>
     <div style="font-size:13px;margin-bottom:8px;"><div style="font-weight:700;">計算のしかた</div>
       <div style="color:var(--text-sub);">新方式は、後継元（旧の商品）と本人の直近6か月の発注をまとめて、1か月に何本使っているかを出します。月間は「直近の発注の合計 ÷ 月数（最大6か月）」の簡単な平均です。発注が1回しかない商品は、今までの月間消費量を使います。</div>
-      <div style="color:var(--text-sub);margin-top:4px;">目標の在庫は、結び付けのある商品は「1か月分」と「殿が手で入れたいつも置いておきたい本数」の多い方です。推奨数は、目標の在庫から今の在庫（新品の数）を引いた数です。</div></div>
+      <div style="color:var(--text-sub);margin-top:4px;">目標の在庫は、「目標日数（いまは${compareDaysLabel(TARGET_DAYS)}）」と「殿が手で入れたいつも置いておきたい本数」の多い方です。推奨数は、目標の在庫から今の在庫（新品の数）を引いた数です。</div></div>
     <div style="font-size:12px;color:var(--text-sub);margin-bottom:8px;">${esc('違う行の番号だけ将軍にお知らせください（例: 比較-ミツイ-A/10 は違う）')}</div>
     <div style="font-size:14px;font-weight:700;margin-bottom:8px;">${esc(`表示 ${t.counts.shown}件／結び付けあり ${t.counts.linked}件`)}</div>
     <div style="font-size:12px;color:var(--text-sub);margin-bottom:8px;">${esc(`${COMPARE_EXCLUDE_NOTE}の商材 ${t.counts.excluded}件は切替が無いため、この比較表から外しています`)}`
