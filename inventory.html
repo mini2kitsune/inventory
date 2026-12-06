@@ -1930,12 +1930,15 @@ function renderStockView(el) {
     <button onclick="checkAllStocktaking()" style="background:var(--surface2);border:1.5px solid rgba(108,99,255,0.2);border-radius:8px;color:var(--text-sub);font-size:12px;font-weight:600;padding:6px 12px;cursor:pointer;">${allChecked ? '全解除' : '全チェック'}</button>
   </div>`;
 
+  let dispMap = null;
+  try { dispMap = getDisplayMonthlyMap(new Date()); } catch (e) { dispMap = null; }
   html += products.map(p => {
     const stock = pendingChanges[p.id] !== undefined ? pendingChanges[p.id] : p.stock;
     const changed = pendingChanges[p.id] !== undefined && pendingChanges[p.id] !== p.stock;
     const isZero = stock === 0;
     const daily = (p.monthlyConsumption || 0) * (p.seasonalFactor || 1) / 30;
-    const avgInfo = daily > 0 ? `月${(p.monthlyConsumption || 0).toFixed(1)}個` : '';
+    const dispT = dispMonthlyText(dispMap && dispMap.get(p.id)); // T3: 推奨と同じ月間（棚卸から／発注から）。無ければ従来の表示
+    const avgInfo = dispT || (daily > 0 ? `月${(p.monthlyConsumption || 0).toFixed(1)}個` : '');
     // UX-1: チェック状態
     const isChecked = !!sessionStorage.getItem('stk_' + p.id);
     // UX-2: 前回棚卸し数量
@@ -3989,6 +3992,55 @@ const TRUE_CONS_NOTE = '棚卸の記録が足りないため発注の実績か�
 function trueConsText(tc) {
   const f1 = x => (Math.round(x * 10) / 10).toFixed(1);
   return `棚卸から 月${f1(tc.monthly)}本（${tc.days}日分: ${tc.sDay} ${tc.sQ}本＋発注${tc.orderQty}本−${tc.eDay} ${tc.eQ}本＝消費${tc.consumption}本）`;
+}
+
+// T3: 商品一覧の『月◯個』を推奨と同じ計算の月間に揃える（表示のみ・手入力値は DB に残し上書きしない）。
+// データ版（商品・仕入先・発注履歴・棚卸履歴・今日の日付）ごとに1回だけ計算してキャッシュする。flag off・計算失敗は null＝従来の表示。
+const TRUE_CONS_SHORT_DAYS = 30; // 棚卸の窓がこの日数未満なら『◯日分』を添える
+let _dispMonthlyCache = { sig: null, map: null };
+function dispMonthlySig(now) {
+  let h = 5381;
+  const add = s => { for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) | 0; };
+  add(toJSTDateKey(now));
+  (DATA.vendors || []).forEach(v => add(`|v${v.id},${v.name},${v.leadTimeDays},${v.isActive}`));
+  (DATA.products || []).forEach(p => add(`|p${p.id},${p.vendorId},${p.name},${p.active},${p.minStock},${p.monthlyConsumption},${p.seasonalFactor},${JSON.stringify(p.demandMeta || null)}`));
+  (DATA.orderHistory || []).forEach(o => add(`|o${o.productId},${o.date},${o.quantity}`));
+  (DATA.stocktakingHistory || []).forEach(k => add(`|s${k.productId},${k.date},${k.quantity}`));
+  return `${h}:${(DATA.products || []).length}:${(DATA.orderHistory || []).length}:${(DATA.stocktakingHistory || []).length}`;
+}
+function getDisplayMonthlyMap(now) {
+  if (!TRUE_CONSUMPTION_ENABLED) return null;
+  const sig = dispMonthlySig(now);
+  if (_dispMonthlyCache.sig === sig) return _dispMonthlyCache.map;
+  let map = null;
+  try {
+    map = new Map();
+    const plan = P2B_ENABLED ? buildP2bPlan(DATA.products, DATA.vendors, DATA.orderHistory, now, DATA.stocktakingHistory) : null;
+    (DATA.products || []).forEach(p => {
+      let monthly = null; let src = null;
+      const pl = plan && plan.get(p.id);
+      if (pl) { monthly = pl.monthly; src = pl.mode === 'stocktake' ? 'stk' : (pl.mode === 'own3m' || pl.mode === 'auto') ? 'ord' : null; }
+      else if (plan) {
+        const nm = buildNonMigratedPlan(p, DATA.vendors, DATA.orderHistory, now, DATA.stocktakingHistory);
+        if (nm) { if (nm.monthly != null) { monthly = nm.monthly; src = nm.tc ? 'stk' : 'ord'; } }
+        else { const tc = trueConsumption(p.id, DATA.stocktakingHistory, DATA.orderHistory, now); if (tc && tc.eligible) { monthly = tc.monthly; src = 'stk'; } } // 旧の道（推奨も棚卸を使う）
+      }
+      else { const tc = trueConsumption(p.id, DATA.stocktakingHistory, DATA.orderHistory, now); if (tc && tc.eligible) { monthly = tc.monthly; src = 'stk'; } }
+      if (!src || !(monthly > 0)) return; // 手入力のまま（従来の表示）
+      let days = null;
+      if (src === 'stk') { const tc = trueConsumption(p.id, DATA.stocktakingHistory, DATA.orderHistory, now); days = tc && tc.eligible ? tc.days : null; }
+      map.set(p.id, { monthly, src, days });
+    });
+  } catch (e) { console.warn('display monthly failed; fallback to manual', e); map = null; }
+  _dispMonthlyCache = { sig, map };
+  return map;
+}
+// 一覧の『月◯個』の文言。e=getDisplayMonthlyMap の1件。無ければ null（従来の表示）
+function dispMonthlyText(e) {
+  if (!e) return null;
+  const f1 = (Math.round(e.monthly * 10) / 10).toFixed(1);
+  if (e.src === 'stk') return `月${f1}個（棚卸から${e.days != null && e.days < TRUE_CONS_SHORT_DAYS ? e.days + '日分' : ''}）`;
+  return `月${f1}個（発注から）`;
 }
 
 // §12.3 月間消費量。events は日付順の { t(ms), q }
