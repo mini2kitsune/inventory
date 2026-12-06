@@ -2526,7 +2526,7 @@ async function saveStockChanges() {
   const recordedToday = new Set(DATA.stocktakingHistory.filter(h => h.date && toJSTDateKey(new Date(h.date)) === todayKey).map(h => h.productId));
   for (const p of DATA.products) {
     if (p.active === false || changedIds.has(p.id) || recordedToday.has(p.id)) continue;
-    if (!sessionStorage.getItem('stk_' + p.id)) continue;
+    if (sessionStorage.getItem('stk_' + p.id) !== todayKey) continue; // 今日（JST）付けのチェックだけ。前日以前の印・旧値 '1' は記録に使わない
     const rec = { id: uid(), productId: p.id, date: now, quantity: p.stock, previousQuantity: p.stock };
     DATA.stocktakingHistory.push(rec);
     sameCountRecords.push(rec);
@@ -5937,7 +5937,7 @@ function toggleStocktakeCheck(productId, e) {
   if (wasChecked) {
     sessionStorage.removeItem(key);
   } else {
-    sessionStorage.setItem(key, '1');
+    sessionStorage.setItem(key, toJSTDateKey(new Date())); // チェックした日（JST）を値に持つ。同数の記録は今日の印だけ
   }
   const card = document.getElementById('card-' + productId);
   const box = document.getElementById('stkbox-' + productId);
@@ -5962,7 +5962,7 @@ function checkAllStocktaking() {
     if (allChecked) {
       sessionStorage.removeItem(key);
     } else {
-      sessionStorage.setItem(key, '1');
+      sessionStorage.setItem(key, toJSTDateKey(new Date()));
     }
     const card = document.getElementById('card-' + p.id);
     const box = document.getElementById('stkbox-' + p.id);
