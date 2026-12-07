@@ -3938,6 +3938,7 @@ function compareLineageRows(ids, products, vendors, orderHistory, predMap, now) 
 // false のときは月間・一覧の表示・7日内の扱いのすべてが従来と同じになる（trueConsumption が使われない）。
 const TRUE_CONSUMPTION_ENABLED = true;
 const TRUE_CONS_MIN_DAYS = 14;      // 窓の始めの棚卸と最後の棚卸がこの日数以上離れていること
+const TRUE_CONS_STALE_DAYS = 21;    // 最後の棚卸 E がこの日数を超えて古く、かつ E 以後に発注があれば『棚卸の記録が古い』として発注の実績へ戻す
 const TRUE_CONS_WINDOW_DAYS = 90;   // 窓の始め＝この日数前以前で最新の棚卸（無ければ最古）
 // 純粋関数。stk=棚卸履歴（{productId,date,quantity}）、orders=発注履歴。在庫・履歴は書き換えない。
 // 2点（窓の始めの棚卸 S・最後の棚卸 E）の差で出すので、途中の欠け・一部棚卸（他商品だけの棚卸日）・同数の記録の有無に依らない。
@@ -3963,14 +3964,17 @@ function trueConsumption(pid, stk, orders, now) {
   const dayN = k => Date.UTC(+k.slice(0, 4), +k.slice(5, 7) - 1, +k.slice(8, 10)) / 86400000;
   const days = dayN(E.key) - dayN(S.key);
   if (days < TRUE_CONS_MIN_DAYS) return { eligible: false, reason: 'short', days, n: recs.length };
-  let orderQty = 0;
+  let orderQty = 0; let afterE = false;
   (orders || []).forEach(h => {
     if (h.productId !== pid) return;
     const t = new Date(h.date).getTime();
     if (!Number.isFinite(t)) return;
     const k = toJSTDateKey(new Date(t)); // 棚卸の当日の発注は次の区間（S日≦d＜E日）
     if (k >= S.key && k < E.key) orderQty += Number(h.quantity) || 0;
+    if (k >= E.key) afterE = true;
   });
+  const staleDays = dayN(toJSTDateKey(now)) - dayN(E.key); // E が古いまま（同数の記録が無い）で E 以後に発注があると、E 以後の消費が月間に入らぬ
+  if (staleDays > TRUE_CONS_STALE_DAYS && afterE) return { eligible: false, reason: 'stale', days, staleDays, n: recs.length };
   const consumption = S.q + orderQty - E.q;
   if (consumption < 0) return { eligible: false, reason: 'negative', days, consumption, n: recs.length };
   const monthly = Math.round(consumption / days * 30.4 * 10) / 10;
@@ -3989,6 +3993,7 @@ function trueConsRecentOrderQty(pid, orders, now, leadDays, tc) {
   return q;
 }
 const TRUE_CONS_NOTE = '棚卸の記録が足りないため発注の実績から';
+function trueConsNoteText(tc) { return tc && tc.reason === 'stale' ? `最後の棚卸が${tc.staleDays}日前のため発注の実績から` : TRUE_CONS_NOTE; }
 function trueConsText(tc) {
   const f1 = x => (Math.round(x * 10) / 10).toFixed(1);
   return `棚卸から 月${f1(tc.monthly)}本（${tc.days}日分: ${tc.sDay} ${tc.sQ}本＋発注${tc.orderQty}本−${tc.eDay} ${tc.eQ}本＝消費${tc.consumption}本）`;
@@ -4150,7 +4155,7 @@ function compareNewRecommendation(p, ctx, opts) {
   const sinceLast = n >= 1 ? (ctx.now.getTime() - lr.events[n - 1].t) / 86400000 : null;
   const L = COMPARE_LOW_FREQ;
   const lowFreq = n < L.minEvents || (avgInterval !== null && avgInterval >= L.intervalDays) || (sinceLast !== null && sinceLast >= L.sinceLastDays) || monthly < L.monthly;
-  return Object.assign({ mode, lineage, items, missingIds, group: isToelP ? 'toel' : 'other', lockMin, dbMinStock: p.minStock || 0, events: n, avgInterval, sinceLast, copyDropped: lr.copyDropped, lowFreq, mo, cur, own3m, tc: mode === 'stocktake' ? tc : null, tcNote: tc && !tc.eligible && !lock }, rec);
+  return Object.assign({ mode, lineage, items, missingIds, group: isToelP ? 'toel' : 'other', lockMin, dbMinStock: p.minStock || 0, events: n, avgInterval, sinceLast, copyDropped: lr.copyDropped, lowFreq, mo, cur, own3m, tc: mode === 'stocktake' ? tc : null, tc0: tc, tcNote: tc && !tc.eligible && !lock }, rec);
 }
 
 // 日数 → 『◯か月分／◯週間分／◯日分』（30の倍数は月、7の倍数は週、それ以外は日）。純粋関数
@@ -4186,14 +4191,14 @@ function compareBasisText(nw) {
     let t3 = `直近3か月（旧＋この商品） 平均${f1(nw.monthly)}本（${o.months.map(x => x.label + x.q).join('・')}）` + (nw.seasonal !== 1 ? `・季節×${nw.seasonal}` : '')
       + ` → ${daysLabel} ${nw.weeks}本・いつも置いておきたい本数 ${minTxt} → 目標 ${nw.target}`;
     if (nw.minStock > 0 && nw.minStock > nw.weeks) t3 += `・いつも置いておきたい本数 ${nw.minStock} で下支え`;
-    if (nw.tcNote) t3 += `（${TRUE_CONS_NOTE}）`;
+    if (nw.tcNote) t3 += `（${trueConsNoteText(nw.tc0)}）`;
     return { text: t3, detail: [] };
   }
   let text = parts.join('＋') + ` → 合計 月${f1(nw.monthly)}本` + (nw.mo && nw.mo.simple ? '（合計÷月数）' : '') + (nw.seasonal !== 1 ? `・季節×${nw.seasonal}` : '')
     + ` → ${daysLabel} ${nw.weeks}本・いつも置いておきたい本数 ${minTxt} → 目標 ${nw.target}`;
   if (nw.minStock > 0 && nw.minStock > nw.weeks) text += `・いつも置いておきたい本数 ${nw.minStock} で下支え`;
   if (nw.copyDropped > 0) text += `・フジシンへの複製分 ${nw.copyDropped}件は1回だけ数えた`;
-  if (nw.tcNote) text += `（${TRUE_CONS_NOTE}）`;
+  if (nw.tcNote) text += `（${trueConsNoteText(nw.tc0)}）`;
   return { text, detail };
 }
 
@@ -4423,7 +4428,7 @@ function buildNonMigratedPlan(p, vendors, orderHistory, now, stk) {
   } else {
     basis = `置いておきたい本数で管理（置いておきたい本数 ${minStock}・在庫 ${p.stock} → 発注 ${rec}）`;
   }
-  if (!useTc && tc && !tc.eligible) basis += `（${TRUE_CONS_NOTE}）`;
+  if (!useTc && tc && !tc.eligible) basis += `（${trueConsNoteText(tc)}）`;
   return { kind: fo.frequent ? 'frequent' : 'occasional', monthly, rec, target, weeks, minStock, days, basis, fo, tc: useTc ? tc : null, deducted };
 }
 // COMPARE-PURE-END
