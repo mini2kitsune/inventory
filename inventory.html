@@ -985,8 +985,11 @@ function saveSyncQueue(q) {
 
 // ---- 後継元リンク（旧商材→新商材）メタ。products.importance 列(text, 未使用)を流用して JSON を保存する ----
 // 列名と中身が合わないが、スキーマ変更なしで運用するための暫定措置。将来 predecessor_ids 列へ移行可能。
+// 『届いた』(S1)。即戻し: RECEIVE_ENABLED を false にする（ボタンが出ず、差し引きは発注数そのまま＝commit 8817496 と同じ）。
+const RECEIVE_ENABLED = true;
+const RCV_KEEP_DAYS = 120; // rcv の印をこの日数だけ保持（古い発注は推奨の差し引きに入らない）
 const DEMAND_META_COLUMN = 'importance'; // 列名は流用。中身は後継元リンクの JSON: {"_demand":1,"pred":[id,...],"lock":{"min":bool,"monthly":bool}}
-function emptyDemandMeta() { return { pred: [], lock: { min: false, monthly: false }, foreign: false }; }
+function emptyDemandMeta() { return { pred: [], lock: { min: false, monthly: false }, foreign: false, rcv: [] }; }
 // raw: DB の importance 値。_demand:1 の目印が無い値は「よそのデータ」として foreign:true とし、読まず・書かない。
 function parseDemandMeta(raw) {
   const meta = emptyDemandMeta();
@@ -1001,14 +1004,23 @@ function parseDemandMeta(raw) {
     meta.lock.min = obj.lock.min === true;
     meta.lock.monthly = obj.lock.monthly === true;
   }
+  if (Array.isArray(obj.rcv)) { // S1『届いた』の印: {o:発注履歴id, q:届いた数, t:時刻}
+    obj.rcv.forEach(r => {
+      if (r && typeof r.o === 'string' && r.o && Number.isInteger(r.q) && r.q >= 1 && r.q <= 999 && typeof r.t === 'string' && r.t) meta.rcv.push({ o: r.o, q: r.q, t: r.t });
+    });
+  }
   return meta;
 }
 // 戻り値: JSON 文字列。中身が空（pred なし・lock なし）なら null（importance を NULL に戻す）。foreign は書いてはならない（呼び出し側で判定）。
 function serializeDemandMeta(meta) {
   const pred = (meta && Array.isArray(meta.pred)) ? meta.pred.filter((x, i, a) => typeof x === 'string' && x && a.indexOf(x) === i) : [];
   const lock = { min: !!(meta && meta.lock && meta.lock.min), monthly: !!(meta && meta.lock && meta.lock.monthly) };
-  if (pred.length === 0 && !lock.min && !lock.monthly) return null;
-  return JSON.stringify({ _demand: 1, pred, lock });
+  const rcvCut = Date.now() - RCV_KEEP_DAYS * 86400000;
+  const rcv = (meta && Array.isArray(meta.rcv)) ? meta.rcv.filter(r => r && typeof r.o === 'string' && Number.isInteger(r.q) && r.q >= 1 && !(new Date(r.t).getTime() < rcvCut)) : [];
+  if (pred.length === 0 && !lock.min && !lock.monthly && rcv.length === 0) return null;
+  const out = { _demand: 1, pred, lock };
+  if (rcv.length > 0) out.rcv = rcv; // rcv が無い商品の JSON は従来と同じ
+  return JSON.stringify(out);
 }
 function hasDemandLinkOrLock(product) {
   const m = product && product.demandMeta;
@@ -2119,6 +2131,174 @@ function aggregateHistoryEntries(entries) {
   }));
 }
 
+// ============================
+// S1『届いた』: 発注した荷が着いたとき在庫数を足す。棚卸ではないので stocktaking_history には書かず（trueConsumption は変わらない）、
+// inventory.current_stock を絶対値で直接 update し、どの発注が届いたかを demandMeta.rcv（products.importance の JSON）に残す。
+// 先に本番へ書き、成功した時だけ端末の数を変える（失敗時は何も変えず理由を出す）。applyStockValue は呼ばない（棚卸として保存されてしまう）。
+// ============================
+const _receiveBusy = new Set();
+function lastStocktakeDayKey(pid) {
+  let best = null;
+  (DATA.stocktakingHistory || []).forEach(h => {
+    if (h.productId !== pid) return;
+    const t = new Date(h.date).getTime();
+    if (!Number.isFinite(t)) return;
+    const k = toJSTDateKey(new Date(t));
+    if (best === null || k > best) best = k;
+  });
+  return best;
+}
+// 履歴の1行（同じ日・同じ商品の発注のまとまり）の届き具合。ボタンを出せない商品は null。
+function receiveRowInfo(item) {
+  if (!RECEIVE_ENABLED) return null;
+  const p = DATA.products.find(x => x.id === item.productId);
+  if (!p || !p.demandMeta || p.demandMeta.foreign) return null;
+  const ids = item.historyIds || [];
+  const stk = lastStocktakeDayKey(p.id);
+  let outstanding = 0, received = 0, ordered = 0;
+  DATA.orderHistory.forEach(h => {
+    if (h.productId !== p.id || !ids.includes(h.id)) return;
+    if (stk && toJSTDateKey(new Date(h.date)) < stk) return; // 最後の棚卸より前の発注は棚卸の数に入っている扱い
+    ordered += Number(h.quantity) || 0;
+    outstanding += orderOutstandingQty(h, DATA.products);
+    received += rcvQtyFor(h, p);
+  });
+  if (ordered === 0 && received === 0) return null;
+  return { pid: p.id, ids, outstanding, received, ordered };
+}
+async function receiveRemoteWrite(pid, newStock, newMetaJson, oldMetaJson) {
+  if (!sbClient || !isOnline) return { ok: false, reason: 'オフラインのため' };
+  try {
+    const r1 = await sbClient.from('products').update({ [DEMAND_META_COLUMN]: newMetaJson }).eq('id', pid).eq('tenant_id', TENANT_ID).select('id');
+    if (r1.error || !r1.data || r1.data.length !== 1) return { ok: false, reason: '商品の印を書けなかったため' };
+    const r2 = await sbClient.from('inventory').update({ current_stock: newStock }).eq('product_id', pid).eq('tenant_id', TENANT_ID).select('product_id');
+    if (r2.error || !r2.data || r2.data.length !== 1) {
+      try { await sbClient.from('products').update({ [DEMAND_META_COLUMN]: oldMetaJson }).eq('id', pid).eq('tenant_id', TENANT_ID); } catch (e) { /* 印を元に戻す努力のみ */ }
+      return { ok: false, reason: '在庫数を書く権限が無いか通信に失敗したため' };
+    }
+    return { ok: true };
+  } catch (e) { return { ok: false, reason: '通信に失敗したため' }; }
+}
+function receiveBlockReason(p, ids) {
+  if (!RECEIVE_ENABLED) return '届いたの機能が止まっています';
+  if (!isOnline || !sbClient) return 'オフラインのため';
+  if (!p.demandMeta || p.demandMeta.foreign) return 'この商品は印を付けられないため';
+  if (pendingChanges[p.id] !== undefined) return '未保存の棚卸があるため（先に保存してください）';
+  const q = getSyncQueue();
+  if (q.some(op => op.productId === p.id || op.id === p.id || (op.type === 'insert_order_history' && ids.includes(op.localId)))) return '同期待ちがあるため（少し待ってもう一度）';
+  return null;
+}
+// ids の発注のうち『まだ届いていない』分を古い順に qty 個だけ届いた扱いにする。qty 省略=全部。
+async function receiveOrders(pid, ids, qty, quiet) {
+  if (_receiveBusy.has(pid)) return false; // 二度押し防止（処理中）
+  const p = DATA.products.find(x => x.id === pid);
+  if (!p) return false;
+  const why = receiveBlockReason(p, ids);
+  if (why) { showToast('届いたにできません: ' + why, 3200); return false; }
+  const stk = lastStocktakeDayKey(pid);
+  const orders = DATA.orderHistory.filter(h => h.productId === pid && ids.includes(h.id) && !(stk && toJSTDateKey(new Date(h.date)) < stk))
+    .sort((a, b) => new Date(a.date) - new Date(b.date));
+  const total = orders.reduce((sum, h) => sum + orderOutstandingQty(h, DATA.products), 0);
+  if (total <= 0) { showToast('もう全部届いています'); return false; }
+  let n = qty === undefined || qty === null ? total : qty;
+  if (!Number.isInteger(n) || n < 1) { showToast('届いた数を1以上の整数で入れてください'); return false; }
+  if (n > total) n = total;
+  _receiveBusy.add(pid);
+  try {
+    const t = new Date().toISOString();
+    const add = []; let left = n;
+    for (const h of orders) {
+      if (left <= 0) break;
+      const take = Math.min(left, orderOutstandingQty(h, DATA.products));
+      if (take > 0) { add.push({ o: h.id, q: take, t }); left -= take; }
+    }
+    const oldMeta = p.demandMeta;
+    const newMeta = { ...oldMeta, rcv: (oldMeta.rcv || []).concat(add) };
+    const newStock = p.stock + n;
+    const res = await receiveRemoteWrite(pid, newStock, serializeDemandMeta(newMeta), serializeDemandMeta(oldMeta));
+    if (!res.ok) { showToast('届いたにできませんでした（何も変えていません）: ' + res.reason, 3600); return false; }
+    const before = p.stock;
+    p.stock = newStock; p.demandMeta = newMeta;
+    saveData(DATA);
+    if (!quiet) {
+      renderContent();
+      const tEl = document.getElementById('toast');
+      tEl.innerHTML = `${esc(p.name)} を${n}個足しました（在庫 ${before}→${newStock}） <button onclick="undoReceive('${pid}','${ids.join(',')}')" style="background:var(--accent);color:#fff;border:none;border-radius:6px;padding:6px 14px;margin-left:8px;font-size:14px;font-weight:600;cursor:pointer;">取り消す</button>`;
+      tEl.classList.add('show');
+      clearTimeout(window._undoTimer);
+      window._undoTimer = setTimeout(() => tEl.classList.remove('show'), 6000);
+    }
+    return true;
+  } finally { _receiveBusy.delete(pid); }
+}
+// 届いたの取り消し: ids の印を外し、足した数を戻す。ただし届いた後に棚卸が保存されていたら在庫数は戻さず印だけ外す（棚卸の数が正）。
+async function undoReceive(pid, idsCsv) {
+  const ids = String(idsCsv).split(',');
+  if (_receiveBusy.has(pid)) return false;
+  const p = DATA.products.find(x => x.id === pid);
+  if (!p || !p.demandMeta) return false;
+  const mine = (p.demandMeta.rcv || []).filter(r => ids.includes(r.o));
+  if (mine.length === 0) { showToast('取り消す印がありません'); return false; }
+  const why = receiveBlockReason(p, ids);
+  if (why) { showToast('取り消せません: ' + why, 3200); return false; }
+  _receiveBusy.add(pid);
+  try {
+    const removed = mine.reduce((sum, r) => sum + r.q, 0);
+    const lastT = Math.max(...mine.map(r => new Date(r.t).getTime()));
+    const stkAfter = (DATA.stocktakingHistory || []).some(h => h.productId === pid && new Date(h.date).getTime() >= lastT);
+    const newStock = stkAfter ? p.stock : Math.max(0, p.stock - removed);
+    const oldMeta = p.demandMeta;
+    const newMeta = { ...oldMeta, rcv: (oldMeta.rcv || []).filter(r => !ids.includes(r.o)) };
+    const res = await receiveRemoteWrite(pid, newStock, serializeDemandMeta(newMeta), serializeDemandMeta(oldMeta));
+    if (!res.ok) { showToast('取り消せませんでした（何も変えていません）: ' + res.reason, 3600); return false; }
+    p.stock = newStock; p.demandMeta = newMeta;
+    saveData(DATA);
+    document.getElementById('toast').classList.remove('show');
+    renderContent();
+    showToast(stkAfter ? '印を外しました（棚卸の数が新しいため在庫数は戻していません）' : `取り消しました（在庫 ${newStock}）`, 2600);
+    return true;
+  } finally { _receiveBusy.delete(pid); }
+}
+// 行のボタン: 隣の入力欄の数（空=全部）で届いた扱いにする
+function receiveFromRow(btn, pid, idsCsv) {
+  const inp = btn.previousElementSibling;
+  const raw = inp && inp.value !== undefined ? String(inp.value).trim() : '';
+  let qty;
+  if (raw !== '') { qty = parseDirectStock(raw); if (qty === null || qty < 1) { showToast('届いた数を1以上の整数で入れてください'); return; } }
+  btn.disabled = true; btn.textContent = '…'; // 二度押し防止（押した瞬間に無効）
+  receiveOrders(pid, idsCsv.split(','), qty).then(ok => { if (!ok) renderContent(); });
+}
+// 取引先の見出し: その日のその取引先の分を全部届いた扱いにする
+async function receiveVendorDay(dateKey, vendorId) {
+  const groups = aggregateHistoryEntries(DATA.orderHistory.filter(h => String(h.vendorId) === String(vendorId) && toJSTDateKey(new Date(h.date)) === dateKey));
+  let done = 0, skipped = 0;
+  for (const g of groups) {
+    const info = receiveRowInfo(g);
+    if (!info || info.outstanding <= 0) continue;
+    const ok = await receiveOrders(info.pid, info.ids, undefined, true);
+    if (ok) done++; else skipped++;
+  }
+  renderContent();
+  showToast(done === 0 && skipped === 0 ? '届いていない分はありません' : `${done}品を届いた扱いにしました${skipped ? `（${skipped}品はできませんでした）` : ''}`, 3000);
+}
+
+function vendorHasOutstanding(vItems) {
+  return vItems.some(it => { const i = receiveRowInfo(it); return i && i.outstanding > 0; });
+}
+function receiveRowHtml(item) {
+  const i = receiveRowInfo(item);
+  if (!i) return '';
+  const ids = esc(i.ids.join(','));
+  let h = '<div style="display:flex;align-items:center;gap:6px;margin-top:6px;flex-wrap:wrap;">';
+  if (i.outstanding > 0) {
+    h += `<input type="text" inputmode="numeric" value="${i.outstanding}" aria-label="届いた数" style="width:44px;height:34px;text-align:center;font-size:16px;border-radius:8px;border:1px solid rgba(46,204,113,0.5);background:var(--surface2);color:var(--text);">`
+      + `<button onclick="receiveFromRow(this,'${i.pid}','${ids}')" style="min-height:34px;padding:0 12px;border:none;border-radius:8px;background:rgba(46,204,113,0.2);color:var(--success,#2ecc71);font-size:13px;font-weight:700;cursor:pointer;">届いた</button>`;
+  }
+  if (i.received > 0) {
+    h += `<button onclick="undoReceive('${i.pid}','${ids}')" style="min-height:34px;padding:0 10px;border:1px solid rgba(46,204,113,0.5);border-radius:8px;background:none;color:var(--success,#2ecc71);font-size:12px;font-weight:700;cursor:pointer;">届いた✓ ${i.received}個（取り消す）</button>`;
+  }
+  return h + '</div>';
+}
 function renderHistoryView(el) {
   if (DATA.orderHistory.length === 0) {
     el.innerHTML = `
@@ -2233,6 +2413,7 @@ function renderHistoryView(el) {
       const rawEntryCount = vItems.reduce((sum, item) => sum + item.historyIds.length, 0);
       html += `<div style="display:flex;align-items:center;justify-content:space-between;font-size:12px;color:var(--accent-light);font-weight:700;margin:10px 0 4px;padding:4px 8px;background:rgba(108,99,255,0.1);border-radius:6px;">
         <span>${esc(vName)}</span>
+        ${vendorHasOutstanding(vItems) ? `<button onclick="receiveVendorDay('${dateKey}','${vendorId}')" style="padding:5px 9px;border:1px solid rgba(46,204,113,0.5);border-radius:7px;background:var(--surface);color:var(--success,#2ecc71);font-size:12px;font-weight:700;white-space:nowrap;cursor:pointer;margin-left:auto;margin-right:6px;">この日の分を全部届いた</button>` : ''}
         <button onclick="openHistoryDateEditor('${dateKey}','${vendorId}',${rawEntryCount})" style="padding:5px 9px;border:1px solid rgba(108,99,255,0.35);border-radius:7px;background:var(--surface);color:var(--accent-light);font-size:12px;font-weight:700;white-space:nowrap;cursor:pointer;">日付修正</button>
       </div>`;
       vItems.forEach(item => {
@@ -2245,6 +2426,7 @@ function renderHistoryView(el) {
                 <span>発注時在庫: ${item.stockAtOrder}</span>
                 ${item.price ? `<span>¥${item.price.toLocaleString()}</span>` : ''}
               </div>
+              ${receiveRowHtml(item)}
             </div>
             <div style="display:flex;align-items:center;gap:10px;">
               <div style="font-size:20px;font-weight:700;color:var(--accent-light);">×${item.quantity}</div>
@@ -2626,7 +2808,7 @@ function generateOrderRecommendations() {
       // P2: リードタイム内に発注済みなら推奨から除外
       const cutoff = new Date(now.getTime() - leadDays * 24 * 60 * 60 * 1000);
       const recentOrder = DATA.orderHistory.find(h =>
-        h.productId === p.id && new Date(h.date) >= cutoff
+        h.productId === p.id && new Date(h.date) >= cutoff && orderStillOutstanding(h, DATA.products)
       );
       if (recentOrder) return;
       orderCart.push({ productId: p.id, quantity: recommended });
@@ -3987,6 +4169,26 @@ function trueConsumption(pid, stk, orders, now) {
   const monthly = Math.round(consumption / days * 30.4 * 10) / 10;
   return { eligible: true, monthly, days, consumption, orderQty, sQ: S.q, eQ: E.q, sDay: S.key, eDay: E.key, n: recs.length };
 }
+// ---- S1『届いた』: 発注の『まだ届いていない数』。届いた印(rcv)は商品の demandMeta に持つ。trueConsumption は使わない・変えない ----
+function rcvQtyFor(h, p) {
+  const m = p && p.demandMeta;
+  if (!m || !Array.isArray(m.rcv)) return 0;
+  return m.rcv.reduce((s, r) => s + (r.o === h.id ? r.q : 0), 0);
+}
+// flag off: 発注数そのまま（従来）。on: 発注数 − 届いた数（0未満は0）
+function orderOutstandingQty(h, products) {
+  const q = Number(h.quantity) || 0;
+  if (!RECEIVE_ENABLED) return q;
+  const p = (products || []).find(x => x.id === h.productId);
+  return Math.max(0, q - rcvQtyFor(h, p));
+}
+// 『直近発注あり』判定用: 届いた印の無い発注は従来どおり常に true（数量0の発注も従来どおり）。全部届き済みの発注だけ false。
+function orderStillOutstanding(h, products) {
+  if (!RECEIVE_ENABLED) return true;
+  const p = (products || []).find(x => x.id === h.productId);
+  if (rcvQtyFor(h, p) === 0) return true;
+  return orderOutstandingQty(h, products) > 0;
+}
 // 7日内0の差し引き化: 最後の棚卸の日（当日を含む）以後、かつ直近 leadDays 以内の発注数。棚卸前の随時発注は棚卸の数に入っているので引かない。
 function trueConsRecentOrderQty(pid, orders, now, leadDays, tc) {
   const cutoff = now.getTime() - leadDays * 86400000;
@@ -3995,7 +4197,7 @@ function trueConsRecentOrderQty(pid, orders, now, leadDays, tc) {
     if (h.productId !== pid) return;
     const t = new Date(h.date).getTime();
     if (!Number.isFinite(t) || t < cutoff || t > now.getTime()) return;
-    if (toJSTDateKey(new Date(t)) >= tc.eDay) q += Number(h.quantity) || 0;
+    if (toJSTDateKey(new Date(t)) >= tc.eDay) q += orderOutstandingQty(h, DATA.products);
   });
   return q;
 }
@@ -4105,7 +4307,7 @@ function compareRecommend(p, vendors, orderHistory, now, monthly, opts) {
       rec = Math.max(0, raw - deducted);
     } else {
       const cutoff = new Date(now.getTime() - leadDays * 24 * 60 * 60 * 1000);
-      recentOrder = (orderHistory || []).some(h => h.productId === p.id && new Date(h.date) >= cutoff);
+      recentOrder = (orderHistory || []).some(h => h.productId === p.id && new Date(h.date) >= cutoff && orderStillOutstanding(h, [p]));
       if (recentOrder) rec = 0; // 現行と同じ: リードタイム内の直近発注で推奨を0にする
     }
   }
@@ -4421,7 +4623,7 @@ function buildNonMigratedPlan(p, vendors, orderHistory, now, stk) {
     rec = Math.max(0, raw - deducted);
   } else if (raw > 0) {
     const cutoff = new Date(now.getTime() - leadDays * 24 * 60 * 60 * 1000);
-    if ((orderHistory || []).some(h => h.productId === p.id && new Date(h.date) >= cutoff)) rec = 0; // 現行と同じ: リードタイム内の直近発注で推奨を0にする
+    if ((orderHistory || []).some(h => h.productId === p.id && new Date(h.date) >= cutoff && orderStillOutstanding(h, [p]))) rec = 0; // 現行と同じ: リードタイム内の直近発注で推奨を0にする
   }
   const f1 = x => (Math.round(x * 10) / 10).toFixed(1);
   let basis;
@@ -4935,7 +5137,7 @@ async function saveProductEdit() {
   if (!p.demandMeta) p.demandMeta = emptyDemandMeta(); // 旧キャッシュ・端末内で新規追加した商品用
   let newDemandMeta = null;   // 変更があるときだけ入る
   if (_editDemandMeta && !_editDemandMeta.foreign && p.demandMeta && !p.demandMeta.foreign && _editInitial) {
-    const nm = { pred: _editDemandMeta.pred.slice(), lock: { min: _editDemandMeta.lock.min, monthly: _editDemandMeta.lock.monthly }, foreign: false };
+    const nm = { pred: _editDemandMeta.pred.slice(), lock: { min: _editDemandMeta.lock.min, monthly: _editDemandMeta.lock.monthly }, foreign: false, rcv: (p.demandMeta.rcv || []).slice() }; // rcv(届いた印)を引き継ぐ。忘れると商品編集で消える
     const lockable = nm.pred.length > 0
       || (DATA.vendors.find(v => v.id === p.vendorId)?.name === 'ミツイ' && isToelProduct(p));
     if (lockable) {
