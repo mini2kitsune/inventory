@@ -1925,8 +1925,9 @@ function renderStockView(el) {
   }
 
   // UX-1: 全チェックボタン
-  const allChecked = products.every(p => !!sessionStorage.getItem('stk_' + p.id));
-  let html = `<div style="display:flex;justify-content:flex-end;margin-bottom:8px;">
+  const allChecked = products.every(p => !!stkGet(p.id));
+  let html = `<div style="display:flex;justify-content:${M1_M2_ENABLED ? 'space-between;align-items:center' : 'flex-end'};margin-bottom:8px;">
+    ${M1_M2_ENABLED ? `<div id="uncountedLine" onclick="jumpToUncounted()" style="font-size:13px;color:var(--text-sub);cursor:pointer;padding:6px 2px;">${uncountedLineHtml()}</div>` : ''}
     <button onclick="checkAllStocktaking()" style="background:var(--surface2);border:1.5px solid rgba(108,99,255,0.2);border-radius:8px;color:var(--text-sub);font-size:12px;font-weight:600;padding:6px 12px;cursor:pointer;">${allChecked ? '全解除' : '全チェック'}</button>
   </div>`;
 
@@ -1940,7 +1941,7 @@ function renderStockView(el) {
     const dispT = dispMonthlyText(dispMap && dispMap.get(p.id)); // T3: 推奨と同じ月間（棚卸から／発注から）。無ければ従来の表示
     const avgInfo = dispT || (daily > 0 ? `月${(p.monthlyConsumption || 0).toFixed(1)}個` : '');
     // UX-1: チェック状態
-    const isChecked = !!sessionStorage.getItem('stk_' + p.id);
+    const isChecked = !!stkGet(p.id);
     // UX-2: 前回棚卸し数量
     const lastStk = (DATA.stocktakingHistory || [])
       .filter(h => h.productId === p.id)
@@ -1963,7 +1964,7 @@ function renderStockView(el) {
         <div class="qty-ctrl">
           <button class="qty-btn minus" onclick="changeStock('${p.id}',-1)">−</button>
           <div style="display:flex;flex-direction:column;align-items:center;width:48px;">
-            <div class="qty-val" id="qty-${p.id}">${stock}</div>
+            <div class="qty-val" id="qty-${p.id}"${M1_M2_ENABLED ? ` onclick="startQtyEdit('${p.id}')" style="cursor:text;"` : ''}>${stock}</div>
             <div class="prev-qty-hint" id="prevhint-${p.id}">${prevHint}</div>
           </div>
           <button class="qty-btn plus" onclick="changeStock('${p.id}',1)">+</button>
@@ -2483,7 +2484,13 @@ function changeStock(productId, delta) {
   const p = DATA.products.find(x => x.id === productId);
   if (!p) return;
   const current = pendingChanges[productId] !== undefined ? pendingChanges[productId] : p.stock;
-  const newVal = Math.max(0, current + delta);
+  applyStockValue(p, Math.max(0, current + delta));
+}
+
+// ±ボタンと直接入力の共通の通り道（保存は従来の pendingChanges → saveStockChanges のまま）
+function applyStockValue(p, newVal) {
+  const productId = p.id;
+  if (M1_M2_ENABLED) { stkSet(productId); syncStkUi(productId); refreshUncountedLine(); } // 触った品は『数えた』
   if (newVal === p.stock) {
     delete pendingChanges[productId];
   } else {
@@ -2526,7 +2533,7 @@ async function saveStockChanges() {
   const recordedToday = new Set(DATA.stocktakingHistory.filter(h => h.date && toJSTDateKey(new Date(h.date)) === todayKey).map(h => h.productId));
   for (const p of DATA.products) {
     if (p.active === false || changedIds.has(p.id) || recordedToday.has(p.id)) continue;
-    if (sessionStorage.getItem('stk_' + p.id) !== todayKey) continue; // 今日（JST）付けのチェックだけ。前日以前の印・旧値 '1' は記録に使わない
+    if (stkGet(p.id) !== todayKey) continue; // 今日（JST）付けのチェックだけ。前日以前の印・旧値 '1' は記録に使わない
     const rec = { id: uid(), productId: p.id, date: now, quantity: p.stock, previousQuantity: p.stock };
     DATA.stocktakingHistory.push(rec);
     sameCountRecords.push(rec);
@@ -5935,49 +5942,109 @@ function showToast(msg, duration) {
 // ============================
 // UX-1: 棚卸しチェック済みマーカー
 // ============================
-function toggleStocktakeCheck(productId, e) {
-  e.stopPropagation();
-  const key = 'stk_' + productId;
-  const wasChecked = !!sessionStorage.getItem(key);
-  if (wasChecked) {
-    sessionStorage.removeItem(key);
-  } else {
-    sessionStorage.setItem(key, toJSTDateKey(new Date())); // チェックした日（JST）を値に持つ。同数の記録は今日の印だけ
-  }
+// 『数えた』印（stk_）。M1_M2_ENABLED=true: 日付(JST)つきで localStorage に保持し、今日の印だけ有効（古い日付は無視）。
+// false: 従来どおり sessionStorage（タブを閉じると消える）。即戻しはこの定数を false にするだけ。
+const M1_M2_ENABLED = true;
+function stkStore() { return M1_M2_ENABLED ? localStorage : sessionStorage; }
+function stkGet(productId) {
+  try {
+    const v = stkStore().getItem('stk_' + productId);
+    if (!M1_M2_ENABLED) return v;
+    return v === toJSTDateKey(new Date()) ? v : null; // 古い日付の印・旧値 '1' は無いものとして扱う
+  } catch (e) { return null; }
+}
+function stkSet(productId) {
+  try { stkStore().setItem('stk_' + productId, toJSTDateKey(new Date())); } catch (e) {} // チェックした日（JST）を値に持つ。同数の記録は今日の印だけ
+}
+function stkClear(productId) {
+  try { stkStore().removeItem('stk_' + productId); } catch (e) {}
+}
+const STK_CHECK_SVG = '<svg width="14" height="14" viewBox="0 0 14 14"><path d="M2 7l3 3 7-7" stroke="#51cf66" stroke-width="2.5" fill="none" stroke-linecap="round"/></svg>';
+// 画面上のチェック表示を印の状態に合わせる
+function syncStkUi(productId) {
+  const on = !!stkGet(productId);
   const card = document.getElementById('card-' + productId);
   const box = document.getElementById('stkbox-' + productId);
-  if (card) card.classList.toggle('stk-checked', !wasChecked);
-  if (box) {
-    box.innerHTML = !wasChecked
-      ? '<svg width="14" height="14" viewBox="0 0 14 14"><path d="M2 7l3 3 7-7" stroke="#51cf66" stroke-width="2.5" fill="none" stroke-linecap="round"/></svg>'
-      : '';
+  if (card) card.classList.toggle('stk-checked', on);
+  if (box) box.innerHTML = on ? STK_CHECK_SVG : '';
+}
+// M2: 『今日まだ数えていない品 ○件』（表示中の仕入先の有効な品）
+function uncountedProducts() {
+  return DATA.products.filter(p => p.vendorId === currentVendorId && p.active !== false && !stkGet(p.id));
+}
+function uncountedLineHtml() {
+  if (!M1_M2_ENABLED) return '';
+  const n = uncountedProducts().length;
+  return n > 0
+    ? `今日まだ数えていない品 <b>${n}件</b> ›`
+    : '今日の分は全部数えました ✓';
+}
+function refreshUncountedLine() {
+  const el = document.getElementById('uncountedLine');
+  if (el) el.innerHTML = uncountedLineHtml();
+}
+function jumpToUncounted() {
+  const first = uncountedProducts().sort(compareProductDisplayOrder)[0];
+  if (!first) return;
+  const card = document.getElementById('card-' + first.id);
+  if (card) card.scrollIntoView({ behavior: 'smooth', block: 'center' });
+}
+
+// M1: 在庫数の数字を押して直接入力。空・整数でない・負・0〜999外は反映せず元の数に戻す。
+function parseDirectStock(raw) {
+  const t = String(raw == null ? '' : raw).trim().replace(/[０-９]/g, c => String.fromCharCode(c.charCodeAt(0) - 0xFEE0));
+  if (!/^\d{1,3}$/.test(t)) return null;
+  const n = parseInt(t, 10);
+  return n >= 0 && n <= 999 ? n : null;
+}
+function startQtyEdit(productId) {
+  const valEl = document.getElementById('qty-' + productId);
+  if (!valEl || valEl.querySelector('input')) return;
+  const orig = valEl.textContent;
+  valEl.innerHTML = `<input type="text" inputmode="numeric" pattern="[0-9]*" maxlength="3" value="${esc(orig)}" style="width:44px;font:inherit;text-align:center;border:1.5px solid var(--accent,#6c63ff);border-radius:6px;background:var(--surface2,#fff);color:inherit;padding:2px 0;">`;
+  const inp = valEl.querySelector('input');
+  let done = false;
+  const finish = (commit) => {
+    if (done) return; done = true;
+    const v = commit ? parseDirectStock(inp.value) : null;
+    valEl.textContent = orig; // 先に元へ。有効なら下で反映
+    if (v !== null) setStockDirect(productId, v);
+  };
+  inp.addEventListener('keydown', ev => { if (ev.key === 'Enter') { ev.preventDefault(); finish(true); } else if (ev.key === 'Escape') finish(false); });
+  inp.addEventListener('blur', () => finish(true));
+  inp.focus(); inp.select();
+}
+function setStockDirect(productId, newVal) {
+  const p = DATA.products.find(x => x.id === productId);
+  if (!p) return;
+  applyStockValue(p, newVal);
+}
+
+function toggleStocktakeCheck(productId, e) {
+  e.stopPropagation();
+  const wasChecked = !!stkGet(productId);
+  if (wasChecked) {
+    stkClear(productId);
+  } else {
+    stkSet(productId);
   }
+  syncStkUi(productId);
+  refreshUncountedLine();
   // 全チェックボタンのラベルを更新
   const products = DATA.products.filter(p => p.vendorId === currentVendorId && p.active !== false);
-  const allChecked = products.every(p => !!sessionStorage.getItem('stk_' + p.id));
+  const allChecked = products.every(p => !!stkGet(p.id));
   const allBtn = document.querySelector('[onclick="checkAllStocktaking()"]');
   if (allBtn) allBtn.textContent = allChecked ? '全解除' : '全チェック';
 }
 
 function checkAllStocktaking() {
   const products = DATA.products.filter(p => p.vendorId === currentVendorId && p.active !== false);
-  const allChecked = products.every(p => !!sessionStorage.getItem('stk_' + p.id));
+  const allChecked = products.every(p => !!stkGet(p.id));
   products.forEach(p => {
-    const key = 'stk_' + p.id;
-    if (allChecked) {
-      sessionStorage.removeItem(key);
-    } else {
-      sessionStorage.setItem(key, toJSTDateKey(new Date()));
-    }
-    const card = document.getElementById('card-' + p.id);
-    const box = document.getElementById('stkbox-' + p.id);
-    if (card) card.classList.toggle('stk-checked', !allChecked);
-    if (box) {
-      box.innerHTML = !allChecked
-        ? '<svg width="14" height="14" viewBox="0 0 14 14"><path d="M2 7l3 3 7-7" stroke="#51cf66" stroke-width="2.5" fill="none" stroke-linecap="round"/></svg>'
-        : '';
-    }
+    if (allChecked) stkClear(p.id); else stkSet(p.id);
+    syncStkUi(p.id);
   });
+  refreshUncountedLine();
   const allBtn = document.querySelector('[onclick="checkAllStocktaking()"]');
   if (allBtn) allBtn.textContent = allChecked ? '全チェック' : '全解除';
 }
