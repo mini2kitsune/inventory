@@ -1976,11 +1976,11 @@ function renderStockView(el) {
         </div>
         <div class="card-left" onclick="openProductEdit('${p.id}')" style="cursor:pointer;margin-left:4px;">
           <div class="product-name">${productNameHtml(p.name)}</div>
-          <div class="product-meta">
+          ${CARD_META_SLIM_ENABLED ? cardMetaSlimHtml(p, dispMap && dispMap.get(p.id), daily) : `<div class="product-meta">
             <span class="product-stock">在庫: ${stock}</span>
             <span>いつも置いておきたい本数: ${p.minStock || 0}</span>
             ${avgInfo ? `<span>${avgInfo}</span>` : ''}
-          </div>${pendingBadgeHtml(p.id)}
+          </div>`}${pendingBadgeHtml(p.id)}
         </div>
         <div class="qty-ctrl">
           <button class="qty-btn minus" onclick="changeStock('${p.id}',-1)">−</button>
@@ -2175,6 +2175,19 @@ function receiveRowInfo(item) {
   if (ordered === 0 && received === 0) return null;
   return { pid: p.id, ids, outstanding, received, ordered };
 }
+// 在庫一覧の名前の下を『最低 3 ・ 月2.1個』に絞る（見た目だけ。値・計算・他画面は不変）。
+// 即戻し: CARD_META_SLIM_ENABLED を false にする（commit 58a1282 と同じ見た目：『在庫: N』『いつも置いておきたい本数: N』『月◯個（棚卸から…）』）。
+const CARD_META_SLIM_ENABLED = true;
+// 月間は数字だけ（出どころ・◯日分は出さない）。丸めは dispMonthlyText と同じ。表示用の月間が無ければ従来どおり手入力の月間、それも無ければ出さない
+function cardMetaSlimMonthly(p, e, daily) {
+  if (e) return `月${(Math.round(e.monthly * 10) / 10).toFixed(1)}個`;
+  return daily > 0 ? `月${(p.monthlyConsumption || 0).toFixed(1)}個` : '';
+}
+function cardMetaSlimHtml(p, e, daily) {
+  const m = cardMetaSlimMonthly(p, e, daily);
+  return `<div class="product-meta"><span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;">最低 ${p.minStock || 0}${m ? ` ・ ${m}` : ''}</span></div>`;
+}
+
 // 在庫一覧の『届き待ち N』印（読むだけ）。即戻し: PENDING_BADGE_ENABLED を false にする（印が出ず、commit e2ff01b と同じ見た目）。
 const PENDING_BADGE_ENABLED = true;
 // 数え方は receiveRowInfo と同じ: 届いたボタンを出せる商品だけ・最後の棚卸の日より前の発注は数えない・orderOutstandingQty の合計
