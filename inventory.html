@@ -802,6 +802,14 @@
   </div>
 </div>
 
+<!-- S3 商品ごとの流れ（読むだけ。商品設定より後ろに置き、重ねたとき上に出る） -->
+<div class="modal-overlay" id="modal-flow">
+  <div class="modal">
+    <h2>流れを見る <button class="modal-close" onclick="closeModal('flow')">&times;</button></h2>
+    <div id="flowBody"></div>
+  </div>
+</div>
+
 <script>
 // ============================
 // Constants
@@ -4208,6 +4216,100 @@ function trueConsText(tc) {
   return `棚卸から 月${f1(tc.monthly)}本（${tc.days}日分: ${tc.sDay} ${tc.sQ}本＋発注${tc.orderQty}本−${tc.eDay} ${tc.eQ}本＝消費${tc.consumption}本）`;
 }
 
+// ---- S3 商品ごとの流れ（読むだけ）: 棚卸・発注・届いた(S1)を日付の新しい順に並べる。DATA・保存・同期には一切触らない ----
+// 即戻し: FLOW_VIEW_ENABLED を false にする（商品設定に『流れを見る』が出ず、commit 50809a9 と同じ）。
+const FLOW_VIEW_ENABLED = true;
+const FLOW_DAYS = 180;  // 直近この日数だけ
+const FLOW_MAX_ROWS = 60;
+function flowMD(t) { const k = toJSTDateKey(new Date(t)); return `${+k.slice(5, 7)}/${+k.slice(8, 10)}`; }
+// 純粋関数。戻り値 { basis, rows:[{t,kind:'stk'|'ord'|'rcv',text,mark}], hasPred, empty }
+function buildProductFlow(pid, now) {
+  now = now || new Date();
+  const nowMs = now.getTime(), cut = nowMs - FLOW_DAYS * 86400000;
+  const p = (DATA.products || []).find(x => x.id === pid);
+  const tms = d => new Date(d).getTime();
+  const stkAll = (DATA.stocktakingHistory || []).filter(h => h && h.productId === pid && Number.isFinite(tms(h.date)))
+    .map(h => ({ t: tms(h.date), q: Number(h.quantity), pq: h.previousQuantity })).sort((a, b) => a.t - b.t);
+  const rcvGroups = new Map(); // 1回の『届いた』（同じ時刻 t の印をまとめる）
+  if (RECEIVE_ENABLED && p && p.demandMeta && !p.demandMeta.foreign && Array.isArray(p.demandMeta.rcv)) {
+    p.demandMeta.rcv.forEach(r => { const t = tms(r.t); if (!Number.isFinite(t)) return; rcvGroups.set(t, (rcvGroups.get(t) || 0) + r.q); });
+  }
+  const rcvAll = [...rcvGroups.entries()].map(([t, q]) => ({ t, q })).sort((a, b) => a.t - b.t);
+  const rows = [];
+  // 棚卸: 同じ日に複数あれば全部出し、計算に使う最後の1行（trueConsumption と同じく同日最後）に印
+  const lastOfDay = new Map();
+  stkAll.forEach(h => { if (h.t <= nowMs) lastOfDay.set(toJSTDateKey(new Date(h.t)), h); });
+  const perDay = new Map();
+  stkAll.forEach(h => { const k = toJSTDateKey(new Date(h.t)); perDay.set(k, (perDay.get(k) || 0) + 1); });
+  stkAll.forEach(h => {
+    if (h.t < cut || h.t > nowMs) return;
+    const pq = h.pq === null || h.pq === undefined || h.pq === '' ? null : Number(h.pq);
+    const tail = pq === null || !Number.isFinite(pq) ? '' : pq === h.q ? '（同じ）' : `（前 ${pq}）`;
+    const k = toJSTDateKey(new Date(h.t));
+    rows.push({ t: h.t, kind: 'stk', text: `${flowMD(h.t)} 数えた ${h.q}${tail}`, mark: perDay.get(k) > 1 && lastOfDay.get(k) === h });
+  });
+  // 発注: 届き待ちは最後の棚卸の日以後の発注だけ（それより前は棚卸の数に入っている扱い＝届いたボタンと同じ）
+  const lastStk = stkAll.length ? toJSTDateKey(new Date(stkAll[stkAll.length - 1].t)) : null;
+  (DATA.orderHistory || []).forEach(h => {
+    if (!h || h.productId !== pid) return;
+    const t = tms(h.date);
+    if (!Number.isFinite(t) || t < cut || t > nowMs) return;
+    const q = Number(h.quantity) || 0;
+    let tail = '';
+    if (RECEIVE_ENABLED && !(lastStk && toJSTDateKey(new Date(t)) < lastStk)) {
+      const out = orderOutstandingQty(h, DATA.products);
+      if (out > 0) tail = `（うち${out} 届き待ち）`;
+    }
+    rows.push({ t, kind: 'ord', text: `${flowMD(t)} 頼んだ +${q}${tail}` });
+  });
+  // 届いた: 在庫の前後は『直前の棚卸の数＋その後の届いた』から出す（直前の棚卸が無ければ前後は出さない）
+  rcvAll.forEach(r => {
+    if (r.t < cut || r.t > nowMs) return;
+    let base = null;
+    stkAll.forEach(h => { if (h.t <= r.t) base = h; });
+    let tail = '';
+    if (base && Number.isFinite(base.q)) {
+      const before = base.q + rcvAll.reduce((s, x) => s + (x.t > base.t && x.t < r.t ? x.q : 0), 0);
+      tail = `（在庫 ${before}→${before + r.q}）`;
+    }
+    rows.push({ t: r.t, kind: 'rcv', text: `${flowMD(r.t)} 届いた +${r.q}${tail}` });
+  });
+  rows.sort((a, b) => b.t - a.t);
+  const tc = trueConsumption(pid, DATA.stocktakingHistory, DATA.orderHistory, now);
+  const basis = tc ? (tc.eligible ? trueConsText(tc) : trueConsNoteText(tc)) : null;
+  const hasPred = !!(p && p.demandMeta && !p.demandMeta.foreign && p.demandMeta.pred.length > 0);
+  return { basis, rows: rows.slice(0, FLOW_MAX_ROWS), hasPred, empty: rows.length === 0 };
+}
+function productFlowHtml(pid, now) {
+  const fl = buildProductFlow(pid, now);
+  const p = (DATA.products || []).find(x => x.id === pid);
+  let html = `<div style="font-size:16px;font-weight:700;margin-bottom:8px;">${esc(p ? p.name : '')}</div>`;
+  if (fl.basis) html += `<div style="font-size:12px;color:var(--text-sub);margin-bottom:10px;">今の月間: ${esc(fl.basis)}</div>`;
+  if (fl.hasPred) html += `<div style="font-size:12px;color:var(--text-sub);margin-bottom:10px;">旧商材の履歴は比較表で</div>`;
+  if (fl.empty) return html + `<div style="font-size:14px;color:var(--text-sub);padding:12px 0;">まだ記録がありません</div>`;
+  const style = { stk: 'border-left:4px solid var(--accent-light);', ord: 'border-left:4px solid var(--text-sub);', rcv: 'border-left:4px solid var(--success);background:rgba(81,207,102,0.08);' };
+  const note = { stk: '', ord: '', rcv: '<span style="font-size:11px;color:var(--success);margin-left:6px;">棚卸ではありません</span>' };
+  html += fl.rows.map(r => `<div style="${style[r.kind]}padding:10px 10px;margin-bottom:6px;border-radius:6px;font-size:14px;min-height:24px;">${esc(r.text)}${note[r.kind]}${r.mark ? '<span style="font-size:11px;color:var(--accent-light);margin-left:6px;">← 計算に使う</span>' : ''}</div>`).join('');
+  return html + `<div style="font-size:11px;color:var(--text-sub);margin-top:6px;">直近${FLOW_DAYS}日・最大${FLOW_MAX_ROWS}行</div>`;
+}
+function openProductFlow(pid) {
+  if (!FLOW_VIEW_ENABLED || !pid) return;
+  document.getElementById('flowBody').innerHTML = productFlowHtml(pid, new Date());
+  openModal('flow');
+}
+// 入口: 商品設定の『複製して追加』の上に『流れを見る』を足す（flag off なら何も足さない）
+function installFlowViewButton() {
+  if (!FLOW_VIEW_ENABLED || document.getElementById('flowViewBtn')) return;
+  const dup = document.querySelector('#modal-editProduct button[onclick="duplicateProduct()"]');
+  if (!dup) return;
+  const b = document.createElement('button');
+  b.id = 'flowViewBtn';
+  b.textContent = '流れを見る';
+  b.setAttribute('style', 'width:100%;margin-top:12px;padding:12px;min-height:44px;background:var(--surface2);border:1.5px solid rgba(108,99,255,0.3);border-radius:12px;color:var(--accent-light);font-size:14px;font-weight:600;cursor:pointer;');
+  b.onclick = () => openProductFlow(document.getElementById('editProductId').value);
+  dup.parentNode.insertBefore(b, dup);
+}
+
 // T3: 商品一覧の『月◯個』を推奨と同じ計算の月間に揃える（表示のみ・手入力値は DB に残し上書きしない）。
 // データ版（商品・仕入先・発注履歴・棚卸履歴・今日の日付）ごとに1回だけ計算してキャッシュする。flag off・計算失敗は null＝従来の表示。
 const TRUE_CONS_SHORT_DAYS = 30; // 棚卸の窓がこの日数未満なら『◯日分』を添える
@@ -6100,6 +6202,7 @@ function closeModal(name) {
 
 document.getElementById('modal-mapping').addEventListener('click', e => { if (e.target.id === 'modal-mapping') closeMappingModal(); });
 document.getElementById('modal-compare').addEventListener('click', e => { if (e.target.id === 'modal-compare') closeCompareModal(); });
+installFlowViewButton(); // S3 入口（FLOW_VIEW_ENABLED=false なら何もしない）
 
 // Close modal on overlay click
 document.querySelectorAll('.modal-overlay').forEach(overlay => {
