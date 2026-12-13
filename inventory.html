@@ -1996,6 +1996,9 @@ function renderStockView(el) {
   el.innerHTML = html;
 }
 
+// 発注かごの各商品の下の根拠の行（『新方式（比較表 … と同じ数）・根拠: …』『切替なし・根拠: …』）を出さない（見た目だけ。根拠は比較表・流れを見る・商品設定で今どおり見られる）。
+// 即戻し: CART_BASIS_HIDE_ENABLED を false にする（commit 3261118 と同じ見た目）。
+const CART_BASIS_HIDE_ENABLED = true;
 function renderOrderView(el) {
   if (orderCart.length === 0) {
     // Auto-generate recommendations
@@ -2073,7 +2076,7 @@ function renderOrderView(el) {
             <span>現在庫: ${item.product.stock}</span>
             <span>いつも置いておきたい本数: ${item.product.minStock || 0}</span>
           </div>
-          ${p2bCardLineHtml(item)}
+          ${CART_BASIS_HIDE_ENABLED ? '' : p2bCardLineHtml(item)}
           <div style="display:flex;align-items:center;justify-content:space-between;margin-top:10px;">
             <div class="order-qty-ctrl">
               <button class="order-qty-btn minus" onclick="changeCartQty(${idx},-1)">−</button>
