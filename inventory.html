@@ -1949,7 +1949,7 @@ function renderStockView(el) {
   let html = `<div style="display:flex;justify-content:${M1_M2_ENABLED ? 'space-between;align-items:center' : 'flex-end'};margin-bottom:8px;">
     ${M1_M2_ENABLED ? `<div id="uncountedLine" onclick="jumpToUncounted()" style="font-size:13px;color:var(--text-sub);cursor:pointer;padding:6px 2px;">${uncountedLineHtml()}</div>` : ''}
     <button onclick="checkAllStocktaking()" style="background:var(--surface2);border:1.5px solid rgba(108,99,255,0.2);border-radius:8px;color:var(--text-sub);font-size:12px;font-weight:600;padding:6px 12px;cursor:pointer;">${allChecked ? '全解除' : '全チェック'}</button>
-  </div>`;
+  </div>${PASTE_IMPORT_ENABLED ? pasteEntryHtml() : ''}`; // S2 入口（false なら何も足さない）
 
   let dispMap = null;
   try { dispMap = getDisplayMonthlyMap(new Date()); } catch (e) { dispMap = null; }
@@ -2751,9 +2751,11 @@ async function saveStockChanges() {
     }
   };
 
+  const savedPids = stockUpdates.map(u => u.productId).concat(sameCountRecords.map(r => r.productId)); // S2: 取り込みの控えに保存を知らせる
   if (!sbClient || !isOnline) {
     stockUpdates.forEach(({ productId, newStock }) => enqueueSync({ type: 'update_stock', productId, newStock }));
     await sendSameCount();
+    if (PASTE_IMPORT_ENABLED) pasteMarkSaved(now, savedPids, false);
     showToast('保存しました');
     return;
   }
@@ -2770,6 +2772,7 @@ async function saveStockChanges() {
     }
   }
   await sendSameCount();
+  if (PASTE_IMPORT_ENABLED) pasteMarkSaved(now, savedPids, !anyFailed && !getSyncQueue().some(op => op && savedPids.includes(op.productId)));
   if (anyFailed) {
     showToast('⚠ サーバー保存に失敗（端末には保存済み）');
   } else {
@@ -6609,6 +6612,499 @@ async function migrateFromLocalStorage() {
     console.error('移行エラー:', e);
     showToast('移行エラー: ' + (e.message || ''));
   }
+}
+
+// ============================
+// S2 写真の答えの貼り付けで棚卸に入れる（案A・商品名で照合・JANは作らぬ）
+// ============================
+// 即戻し: PASTE_IMPORT_ENABLED を false にする（棚卸画面に入口が出ず、commit b4b1ae7 と同じ動き）。
+// 『棚卸に入れる』は pendingChanges に入れるだけ。保存は今の『保存する』（saveStockChanges）のまま。新しい保存の通り道は作らない。
+// 写真に無い商品は1つも変えない。通知なし・設定項目なし。
+const PASTE_IMPORT_ENABLED = true;
+const PASTE_UNSURE_RE = /奥|重な|隠れ|不明|読めず|[?？]/; // AI が自信の無さを書いた字
+const PASTE_UNDO_SKEW_MS = 60000; // 本番の棚卸の時刻は本番の時計で付く（update_stock）。端末の時計とのずれを見込む幅
+let _pasteState = null; // 確認一覧の中身
+let _pasteText = '';
+let _pasteUndoBusy = false;
+function pasteImportKey() { return `inventory_import_last_${TENANT_ID}`; }
+function pasteLoadBackup() {
+  try { const b = JSON.parse(localStorage.getItem(pasteImportKey()) || 'null'); return b && Array.isArray(b.items) ? b : null; } catch (e) { return null; }
+}
+function pasteSaveBackup(b) {
+  try { if (b) localStorage.setItem(pasteImportKey(), JSON.stringify(b)); else localStorage.removeItem(pasteImportKey()); return true; } catch (e) { return false; }
+}
+function pasteIsLive(p) {
+  return !!p && p.active !== false && DATA.vendors.find(v => v.id === p.vendorId)?.isActive !== false;
+}
+
+// ---- 『商品一覧をコピー』: [id頭] 名前 を1行ずつ ----
+function pasteListProducts() {
+  const vOrder = new Map((DATA.vendors || []).map((v, i) => [v.id, i]));
+  return DATA.products.filter(pasteIsLive)
+    .sort((a, b) => ((vOrder.has(a.vendorId) ? vOrder.get(a.vendorId) : 1e9) - (vOrder.has(b.vendorId) ? vOrder.get(b.vendorId) : 1e9)) || compareProductDisplayOrder(a, b));
+}
+// id の頭は4文字から。他の商品（終売も含む）と重ならぬまで伸ばす＝コピーの度に変わらぬ番号
+function pasteIdHeads(listed, all) {
+  const others = (all || listed).map(p => String(p.id));
+  const m = new Map();
+  listed.forEach(p => {
+    const id = String(p.id);
+    let n = 4;
+    while (n < id.length && others.some(o => o !== id && o.startsWith(id.slice(0, n)))) n++;
+    m.set(id, id.slice(0, n));
+  });
+  return m;
+}
+function pasteCopyListText() {
+  const list = pasteListProducts();
+  const heads = pasteIdHeads(list, DATA.products);
+  return list.map(p => `[${heads.get(String(p.id))}] ${p.name}`).join('\n');
+}
+async function pasteCopyList() {
+  const text = pasteCopyListText();
+  const n = text ? text.split('\n').length : 0;
+  let copied = false;
+  try { if (navigator.clipboard && navigator.clipboard.writeText) { await navigator.clipboard.writeText(text); copied = true; } } catch (e) { copied = false; }
+  if (!copied) {
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text; ta.setAttribute('readonly', ''); ta.style.position = 'fixed'; ta.style.opacity = '0';
+      document.body.appendChild(ta); ta.select(); copied = document.execCommand('copy'); document.body.removeChild(ta);
+    } catch (e) { copied = false; }
+  }
+  showToast(copied ? `商品一覧 ${n}件をコピーしました` : 'コピーできませんでした', 2400);
+}
+
+// ---- 読み取り ----
+function pasteToHalf(s) { return String(s).replace(/[０-９]/g, c => String.fromCharCode(c.charCodeAt(0) - 0xFEE0)); }
+// 末尾の数。『×n／x n／: n／タブ n／n本／n個』だけを数とみなす。区切りの無い末尾の数字（A/10 の 10）は数にしない
+function pasteCountMatch(str) {
+  const s = String(str).replace(/[。.\s]+$/, '');
+  const pats = [
+    /^(.*?)\s*[×✕*＊]\s*(\d{1,3})\s*(?:本|個|箱)?$/,
+    /^(.*?)\s+[xX]\s*(\d{1,3})\s*(?:本|個|箱)?$/,
+    /^(.*?[\d)）])[xX](\d{1,3})\s*(?:本|個|箱)?$/,
+    /^(.*?)\s*[:：=＝]\s*(\d{1,3})\s*(?:本|個|箱)?$/,
+    /^(.*?)\t+\s*(\d{1,3})\s*(?:本|個|箱)?$/,
+  ];
+  for (const re of pats) { const m = s.match(re); if (m) return { name: m[1].trim(), qty: parseInt(m[2], 10) }; }
+  const u = s.match(/^(.*?)(\s+|[^\d/\s])(\d{1,3})\s*(?:本|個)$/); // 『シャンプー 3本』。直前が数字や / なら数にしない
+  if (u) return { name: (u[1] + (u[2].trim() ? u[2] : '')).trim(), qty: parseInt(u[3], 10) };
+  return null;
+}
+// 見出しつき『アッシュ A（12）: A/14』は最後の見出しの『:／：』より後ろだけ。『e:Pink』のような名前の中の : は残す
+function pasteStripHeading(name) {
+  const s = String(name);
+  for (let i = s.length - 1; i >= 0; i--) {
+    const ch = s[i];
+    if (ch !== ':' && ch !== '：') continue;
+    if (ch === '：' || /\s/.test(s[i + 1] || '') || /[)）]/.test(s[i - 1] || '')) return s.slice(i + 1).trim();
+  }
+  return s.trim();
+}
+function parsePasteItem(raw) {
+  const s = String(raw).replace(/^\s*(?:[-*・•●○]|\d{1,2}[.)．])\s+/, '').trim();
+  const unsure = PASTE_UNSURE_RE.test(s);
+  const half = pasteToHalf(s);
+  let m = pasteCountMatch(half);
+  if (!m) { const t = half.match(/^(.*?)\s*[（(][^（()）]*[）)]\s*[。.]?$/); if (t) m = pasteCountMatch(t[1]); } // 『×2（奥に1本）』の添え書き
+  if (!m) return { raw: s, name: s, qty: null, head: null, unsure };
+  let name = pasteStripHeading(m.name);
+  let head = null;
+  const hm = name.match(/^\[([0-9A-Za-z_-]{4,})\]\s*(.*)$/);
+  if (hm) { head = hm[1]; name = hm[2].trim(); }
+  if (!name && !head) return { raw: s, name: s, qty: null, head: null, unsure };
+  return { raw: s, name, qty: m.qty, head, unsure };
+}
+// 行と『、，,』で区切る。数字の無い行・項目（前置き・見出し）は飛ばす
+function parsePasteCounts(text) {
+  const items = [], unreadable = [];
+  String(text || '').split(/\r?\n/).forEach((line, li) => {
+    const L = line.trim();
+    if (!L || /^#/.test(L) || !/[0-9０-９]/.test(L)) return;
+    L.split(/[、，,]/).forEach(chunk => {
+      const c = chunk.trim();
+      if (!c || !/[0-9０-９]/.test(c)) return;
+      const it = parsePasteItem(c);
+      it.line = li;
+      if (it.qty === null) unreadable.push(it.raw); else items.push(it);
+    });
+  });
+  return { items, unreadable };
+}
+
+// ---- 照合: ①[id頭] ②名前の完全一致 ③normalizeReferenceName ④トエルの色番 ⑤名前を含む候補 ⑥保留 ----
+function matchPastedName(item, products) {
+  const name = typeof item === 'string' ? item : item.name;
+  const head = typeof item === 'string' ? null : item.head;
+  const all = products || [];
+  const decide = (hits, via) => {
+    if (!hits.length) return null;
+    const live = hits.filter(pasteIsLive);
+    if (live.length === 1) return { pid: live[0].id, status: 'ok', cands: [], via };
+    if (live.length > 1) return { pid: null, status: 'cands', cands: live.map(p => p.id), via };
+    if (hits.length === 1) return { pid: hits[0].id, status: 'old', cands: [], via }; // 終売: 旧商材として要確認
+    return { pid: null, status: 'cands', cands: hits.map(p => p.id), via };
+  };
+  let r = null;
+  if (head) r = decide(all.filter(p => String(p.id).startsWith(head)), 'id');
+  if (!r && name) r = decide(all.filter(p => p.name === name), 'name');
+  const nn = normalizeReferenceName(name);
+  if (!r && nn) r = decide(all.filter(p => normalizeReferenceName(p.name) === nn), 'norm');
+  if (!r && nn) {
+    const code = getToelProductCode({ name });
+    if (code) r = decide(all.filter(p => isToelProduct(p) && getToelProductCode(p) === code), 'toel');
+  }
+  if (!r && nn.length >= 2) r = decide(all.filter(p => normalizeReferenceName(p.name).includes(nn)), 'part');
+  return r || { pid: null, status: 'none', cands: [], via: null };
+}
+
+// ---- 確認一覧の中身 ----
+function pasteMonthly(p, now) {
+  let e = null;
+  try { const m = getDisplayMonthlyMap(now); e = m && m.get(p.id); } catch (er) { e = null; }
+  return e && e.monthly > 0 ? e.monthly : (Number(p.monthlyConsumption) || 0);
+}
+// 最後の棚卸の日（当日を含む）以後の『まだ届いていない数』の合計（S1 の orderOutstandingQty）
+function pasteOutstandingSinceLastCount(pid) {
+  const last = lastStocktakeDayKey(pid);
+  return (DATA.orderHistory || []).filter(h => h.productId === pid && h.date && (!last || toJSTDateKey(new Date(h.date)) >= last))
+    .reduce((s, h) => s + orderOutstandingQty(h, DATA.products), 0);
+}
+function pasteRowValue(r) { return r.edited !== undefined && r.edited !== null ? r.edited : r.qty; }
+function pasteEvalRow(r, now) {
+  r.qty = r.parts.reduce((a, b) => a + b, 0);
+  r.flags = { a: !r.pid, b: !!r.unsure, c: false, d: false, f: false, old: false };
+  if (!r.pid) return r;
+  const p = DATA.products.find(x => x.id === r.pid);
+  if (!p) { r.pid = null; r.flags.a = true; return r; }
+  const v = pasteRowValue(r);
+  r.name = p.name; r.prev = p.stock;
+  r.flags.old = !pasteIsLive(p);
+  r.flags.c = Math.abs(v - p.stock) > Math.max(3, Math.ceil(pasteMonthly(p, now))) || (p.stock > 0 && v === 0);
+  r.flags.d = v > p.stock + pasteOutstandingSinceLastCount(p.id);
+  r.manual = pendingChanges[p.id];
+  r.flags.f = r.manual !== undefined;
+  if (r.include === undefined) r.include = !r.flags.old; // 旧商材は初めは足さない
+  if (r.useManual === undefined) r.useManual = r.flags.f; // 手で入れた数を初めは残す
+  return r;
+}
+function pasteNeedsConfirm(r) { const f = r.flags; return f.a || f.b || f.c || f.d || f.f || f.old; }
+function buildPasteReview(text, now) {
+  const { items, unreadable } = parsePasteCounts(text);
+  const rows = [], held = [], byPid = new Map();
+  let matchedItems = 0, matchedQty = 0;
+  items.forEach((it, i) => {
+    const m = matchPastedName(it, DATA.products);
+    if (m.pid) {
+      matchedItems++; matchedQty += it.qty;
+      let row = byPid.get(m.pid);
+      if (!row) { row = { pid: m.pid, cands: [], parts: [], texts: [], unsure: false, via: m.via }; byPid.set(m.pid, row); rows.push(row); }
+      row.parts.push(it.qty); row.texts.push(it.raw); if (it.unsure) row.unsure = true; // 同じ商品が何度も出たら足す（棚＋箱）
+    } else if (m.status === 'cands') {
+      rows.push({ pid: null, cands: m.cands, parts: [it.qty], texts: [it.raw], unsure: it.unsure, name: it.name, include: false });
+    } else held.push(it);
+  });
+  const readN = items.length;
+  let stop = null;
+  if (readN === 0) stop = '数の読める項目がありませんでした（「A/10 ×2」の形で貼り付けてください）';
+  else if (matchedItems * 2 < readN) stop = `商品と照合できたのが ${readN}項目中 ${matchedItems}項目でした（半分未満のため止めました）`;
+  else if (matchedQty === 0) stop = '照合できた数が全部0でした';
+  rows.forEach(r => pasteEvalRow(r, now));
+  return { rows, held, unreadable, readN, matchedItems, stop };
+}
+// 棚卸に入れる行: 照合済み・入れる印あり・手入力を残す行は除く
+function pasteTargets(st) {
+  return (st && !st.stop ? st.rows : []).filter(r => r.pid && r.include && !(r.flags.f && r.useManual));
+}
+
+// ---- 画面 ----
+function pasteBtnStyle(primary) {
+  return primary
+    ? 'min-height:44px;padding:10px 14px;border:none;border-radius:10px;background:var(--accent);color:#fff;font-size:15px;font-weight:700;cursor:pointer;'
+    : 'min-height:40px;padding:8px 12px;border:1.5px solid rgba(108,99,255,0.3);border-radius:10px;background:var(--surface2);color:var(--text);font-size:13px;font-weight:600;cursor:pointer;';
+}
+function pasteEntryHtml() {
+  if (!PASTE_IMPORT_ENABLED) return '';
+  let h = `<div id="pasteEntry" style="display:flex;gap:8px;margin-bottom:8px;">
+    <button onclick="pasteCopyList()" style="flex:1;${pasteBtnStyle(false)}">商品一覧をコピー</button>
+    <button onclick="openPasteImport()" style="flex:1;${pasteBtnStyle(false)}">貼り付けで入力</button>
+  </div>`;
+  const b = pasteLoadBackup();
+  if (b && !b.savedAt) {
+    h += `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;font-size:12px;color:var(--text-sub);">
+      <span>貼り付けで入れた${b.items.length}件はまだ保存していません</span>
+      <button onclick="cancelPasteImport()" style="${pasteBtnStyle(false)}">取り込みを取り消す</button></div>`;
+  } else if (pasteUndoAvailable(new Date())) {
+    h += `<div style="display:flex;justify-content:flex-end;margin-bottom:8px;">
+      <button onclick="undoPasteImport()" style="${pasteBtnStyle(false)}">直前の取り込みを元に戻す</button></div>`;
+  }
+  return h;
+}
+function pasteModalEl() {
+  let el = document.getElementById('modal-pasteImport');
+  if (el) return el;
+  el = document.createElement('div');
+  el.className = 'modal-overlay';
+  el.id = 'modal-pasteImport';
+  el.innerHTML = `<div class="modal" style="max-width:520px;"><h2><span id="pasteTitle">貼り付けで入力</span> <button class="modal-close" onclick="closePasteModal()">&times;</button></h2><div id="pasteBody"></div></div>`;
+  el.addEventListener('click', e => { if (e.target === el) closePasteModal(); });
+  document.body.appendChild(el);
+  return el;
+}
+function closePasteModal() {
+  const el = document.getElementById('modal-pasteImport');
+  if (el) el.classList.remove('show');
+  _pasteState = null;
+}
+function openPasteImport() {
+  if (!PASTE_IMPORT_ENABLED) return;
+  pasteModalEl();
+  _pasteState = null;
+  document.getElementById('pasteTitle').textContent = '貼り付けで入力';
+  document.getElementById('pasteBody').innerHTML = `
+    <div style="font-size:13px;color:var(--text-sub);margin-bottom:8px;">写真を見た Claude の答え（「A/10 ×2」の形）をそのまま貼り付けてください。写真に無い商品は変わりません。</div>
+    <textarea id="pasteText" rows="10" placeholder="A/14 ×2、A/12 ×2、A/10 ×4" style="width:100%;box-sizing:border-box;font-size:16px;padding:10px;border-radius:10px;border:1.5px solid rgba(108,99,255,0.3);background:var(--surface2);color:var(--text);"></textarea>
+    <div style="display:flex;gap:8px;margin-top:10px;">
+      <button onclick="closePasteModal()" style="flex:1;${pasteBtnStyle(false)}">やめる</button>
+      <button onclick="readPasteImport()" style="flex:2;${pasteBtnStyle(true)}">読み取る</button>
+    </div>`;
+  document.getElementById('pasteText').value = _pasteText;
+  document.getElementById('modal-pasteImport').classList.add('show');
+}
+function readPasteImport() {
+  const ta = document.getElementById('pasteText');
+  _pasteText = ta ? ta.value : '';
+  _pasteState = buildPasteReview(_pasteText, new Date());
+  renderPasteReview();
+}
+function pasteRowHtml(r, i) {
+  const f = r.flags;
+  const tag = (t, col) => `<span style="display:inline-block;font-size:11px;padding:1px 6px;border-radius:6px;margin:2px 4px 0 0;background:${col};color:#111;">${t}</span>`;
+  let tags = '';
+  if (f.b) tags += tag('AIが自信なし', 'var(--warning)');
+  if (f.c) tags += tag('差が大きい', 'var(--warning)');
+  if (f.d) tags += tag('発注が無いのに増えた', 'var(--warning)');
+  let body = '';
+  if (!r.pid) {
+    body = `<div style="font-size:12px;color:var(--text-sub);">「${esc(r.texts.join(' ／ '))}」 候補が${r.cands.length}つあります。押して選んでください（選ぶまで入りません）</div>
+      <div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:6px;">${r.cands.map((pid, j) => { const p = DATA.products.find(x => x.id === pid); return `<button onclick="pasteChoose(${i},${j})" style="${pasteBtnStyle(false)}">${esc(p ? p.name : pid)}</button>`; }).join('')}</div>`;
+    return `<div style="padding:10px 0;border-bottom:1px solid rgba(255,255,255,0.06);">${body}</div>`;
+  }
+  const v = pasteRowValue(r);
+  const sum = r.parts.length > 1 ? `<div style="font-size:12px;color:var(--text-sub);">${r.parts.join('＋')}＝${r.qty}${r.edited !== undefined && r.edited !== null ? `（直した数 ${r.edited}）` : ''}</div>` : '';
+  const shown = f.f && r.useManual ? r.manual : v;
+  const dim = (f.old && !r.include) || (f.f && r.useManual) ? 'opacity:0.55;' : '';
+  let extra = '';
+  if (f.old) extra += `<div style="font-size:12px;margin-top:4px;">${tag('旧商材（終売）', 'var(--warning)')}<button onclick="pasteToggleInclude(${i})" style="${pasteBtnStyle(false)}">${r.include ? '入れる → 入れない' : '入れない → 入れる'}</button></div>`;
+  if (f.f) extra += `<div style="display:flex;gap:6px;margin-top:6px;">
+      <button onclick="pasteSetManual(${i},true)" style="flex:1;${pasteBtnStyle(false)}${r.useManual ? 'border-color:var(--accent);' : ''}">手で入れた ${r.manual} を残す</button>
+      <button onclick="pasteSetManual(${i},false)" style="flex:1;${pasteBtnStyle(false)}${!r.useManual ? 'border-color:var(--accent);' : ''}">写真の ${v} にする</button></div>`;
+  return `<div style="padding:10px 0;border-bottom:1px solid rgba(255,255,255,0.06);">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;${dim}">
+      <div style="min-width:0;flex:1;font-size:14px;">${productNameHtml(r.name)}</div>
+      <div style="white-space:nowrap;font-size:15px;">${r.prev} → <b id="pasteq-${i}" onclick="pasteEditQty(${i})" style="display:inline-block;min-width:40px;min-height:32px;line-height:32px;text-align:center;border-radius:8px;background:var(--surface2);cursor:pointer;">${shown}</b></div>
+    </div>${sum}${tags ? `<div>${tags}</div>` : ''}${extra}</div>`;
+}
+function renderPasteReview() {
+  const st = _pasteState;
+  const body = document.getElementById('pasteBody');
+  if (!st || !body) return;
+  document.getElementById('pasteTitle').textContent = '読み取りの確認';
+  const back = `<button onclick="openPasteImport()" style="flex:1;${pasteBtnStyle(false)}">貼り付けに戻る</button>`;
+  if (st.stop) {
+    body.innerHTML = `<div style="font-size:14px;margin:8px 0 14px;">何も入れていません。<br>${esc(st.stop)}</div><div style="display:flex;gap:8px;">${back}</div>`;
+    return;
+  }
+  const idx = st.rows.map((r, i) => i);
+  const need = idx.filter(i => pasteNeedsConfirm(st.rows[i]));
+  const rest = idx.filter(i => !pasteNeedsConfirm(st.rows[i]));
+  const n = pasteTargets(st).length;
+  let h = `<div style="font-size:12px;color:var(--text-sub);margin-bottom:6px;">読めた ${st.readN}項目・照合 ${st.matchedItems}項目。数字を押すと直せます。</div>`;
+  h += `<div style="font-weight:700;margin:6px 0;color:${need.length + st.held.length ? 'var(--warning)' : 'var(--success)'};">要確認 ${need.length + st.held.length}件</div>`;
+  h += need.map(i => pasteRowHtml(st.rows[i], i)).join('');
+  if (st.held.length) h += `<div style="font-size:12px;color:var(--text-sub);padding:8px 0;">保留（照合できず・入れません）: ${st.held.map(it => esc(it.raw)).join(' ／ ')}</div>`;
+  if (rest.length) h += `<div style="font-weight:700;margin:12px 0 4px;">前の数 → 新しい数</div>` + rest.map(i => pasteRowHtml(st.rows[i], i)).join('');
+  if (st.unreadable.length) h += `<div style="font-size:12px;color:var(--text-sub);padding:8px 0;">数が読めない（入れません）: ${st.unreadable.map(esc).join(' ／ ')}</div>`;
+  h += `<div style="display:flex;gap:8px;margin-top:12px;position:sticky;bottom:0;background:var(--surface);padding:8px 0;">${back}
+    <button onclick="applyPasteImport()" ${n ? '' : 'disabled'} style="flex:2;${pasteBtnStyle(true)}${n ? '' : 'opacity:0.5;'}">棚卸に入れる（${n}件）</button></div>`;
+  body.innerHTML = h;
+}
+function pasteChoose(i, j) {
+  const st = _pasteState; const r = st && st.rows[i];
+  if (!r || r.pid || !r.cands[j]) return;
+  const pid = r.cands[j];
+  const ex = st.rows.find(x => x !== r && x.pid === pid);
+  if (ex) { ex.parts.push(...r.parts); ex.texts.push(...r.texts); if (r.unsure) ex.unsure = true; st.rows.splice(i, 1); pasteEvalRow(ex, new Date()); }
+  else { r.pid = pid; r.cands = []; r.include = undefined; pasteEvalRow(r, new Date()); }
+  renderPasteReview();
+}
+function pasteToggleInclude(i) {
+  const r = _pasteState && _pasteState.rows[i]; if (!r) return;
+  r.include = !r.include; renderPasteReview();
+}
+function pasteSetManual(i, keep) {
+  const r = _pasteState && _pasteState.rows[i]; if (!r) return;
+  r.useManual = !!keep; renderPasteReview();
+}
+// 数字を押して直す（M1 と同じ入力の検査 parseDirectStock）
+function pasteEditQty(i) {
+  const r = _pasteState && _pasteState.rows[i];
+  const el = document.getElementById('pasteq-' + i);
+  if (!r || !el || el.querySelector('input')) return;
+  const orig = el.textContent;
+  el.innerHTML = `<input type="text" inputmode="numeric" pattern="[0-9]*" maxlength="3" value="${esc(orig)}" style="width:48px;font-size:16px;text-align:center;border:1.5px solid var(--accent);border-radius:6px;background:var(--surface2);color:inherit;padding:2px 0;">`;
+  const inp = el.querySelector('input');
+  let done = false;
+  const finish = (commit) => {
+    if (done) return; done = true;
+    const v = commit ? parseDirectStock(inp.value) : null;
+    if (v !== null) { r.edited = v; if (r.flags.f) r.useManual = false; pasteEvalRow(r, new Date()); }
+    renderPasteReview();
+  };
+  inp.addEventListener('keydown', ev => { if (ev.key === 'Enter') { ev.preventDefault(); finish(true); } else if (ev.key === 'Escape') finish(false); });
+  inp.addEventListener('blur', () => finish(true));
+  inp.focus(); inp.select();
+}
+
+// ---- 『棚卸に入れる』: pendingChanges に入れるだけ（applyStockValue＝±と同じ通り道）。控えを端末に残す ----
+function applyPasteImport() {
+  const st = _pasteState;
+  if (!st || st.stop) return 0;
+  const targets = pasteTargets(st);
+  if (!targets.length) { showToast('入れる商品がありません'); return 0; }
+  const prevB = pasteLoadBackup();
+  const items = prevB && !prevB.savedAt ? prevB.items.slice() : []; // 保存前の取り込みが残っていれば足す（一番初めの前の状態を保つ）
+  const have = new Set(items.map(x => x.pid));
+  targets.forEach(r => {
+    const p = DATA.products.find(x => x.id === r.pid);
+    if (!p || have.has(p.id)) return;
+    items.push({ pid: p.id, prevPending: pendingChanges[p.id] !== undefined ? pendingChanges[p.id] : null, prevStock: p.stock, prevMark: stkGet(p.id) });
+    have.add(p.id);
+  });
+  if (!pasteSaveBackup({ at: new Date().toISOString(), items, savedAt: null })) { showToast('端末に控えを書けないため止めました（何も変えていません）', 3200); return 0; }
+  let n = 0;
+  targets.forEach(r => {
+    const p = DATA.products.find(x => x.id === r.pid);
+    if (!p) return;
+    applyStockValue(p, pasteRowValue(r));
+    n++;
+  });
+  persistPendingStockChanges();
+  closePasteModal();
+  render();
+  showToast(`${n}件を棚卸に入れました。確かめて「保存」を押してください`, 3000);
+  return n;
+}
+// 保存前の取り消し: pendingChanges を控えの前の値へ（手で入れた分は prevPending に残る）、取り込みで立てた印だけ外す
+function cancelPasteImport() {
+  const b = pasteLoadBackup();
+  if (!b || b.savedAt) return false;
+  b.items.forEach(it => {
+    if (it.prevPending === null || it.prevPending === undefined) delete pendingChanges[it.pid]; else pendingChanges[it.pid] = it.prevPending;
+    if (!it.prevMark) stkClear(it.pid);
+  });
+  persistPendingStockChanges();
+  pasteSaveBackup(null);
+  render();
+  showToast('取り込みを取り消しました');
+  return true;
+}
+// saveStockChanges からの小さなフック。ok=false（オフライン・本番へ書けず）なら元に戻すは出さず控えを捨てる
+function pasteMarkSaved(at, pids, ok) {
+  const b = pasteLoadBackup();
+  if (!b || !b.items.some(it => pids.includes(it.pid))) return;
+  if (b.savedAt) { b.later = true; pasteSaveBackup(b); return; } // 取り込みの後に同じ商品をもう一度保存した → 元に戻すは出さない
+  if (!ok) { pasteSaveBackup(null); return; }
+  b.savedAt = at;
+  pasteSaveBackup(b);
+}
+// 元に戻すを出す条件: 保存が今日（JST）・オンライン・その後に同じ商品の保存/未保存の数/同期待ちが無い
+function pasteUndoAvailable(now) {
+  const b = pasteLoadBackup();
+  if (!b || !b.savedAt || b.later || !b.items.length) return false;
+  if (toJSTDateKey(new Date(b.savedAt)) !== toJSTDateKey(now || new Date())) return false;
+  if (!isOnline || !sbClient) return false;
+  const pids = new Set(b.items.map(x => x.pid));
+  const t1 = new Date(b.savedAt).getTime() + PASTE_UNDO_SKEW_MS;
+  if ((DATA.stocktakingHistory || []).some(h => pids.has(h.productId) && new Date(h.date).getTime() > t1)) return false;
+  if ([...pids].some(pid => pendingChanges[pid] !== undefined)) return false;
+  if (getSyncQueue().some(op => op && pids.has(op.productId))) return false;
+  return true;
+}
+// 消す棚卸の行: 控えの商品・保存の時刻（ずれ幅つき）以後・前の数が控えの prevStock（取り込みの保存の行だけ）
+function pasteUndoRowFilter(b) {
+  const prev = new Map(b.items.map(x => [x.pid, Number(x.prevStock)]));
+  const t0 = new Date(b.savedAt).getTime() - PASTE_UNDO_SKEW_MS;
+  return (pid, dateStr, prevQty) => prev.has(pid) && new Date(dateStr).getTime() >= t0 && Number(prevQty) === prev.get(pid);
+}
+async function pasteRevertStock(done) {
+  for (const d of done) {
+    try { await sbClient.from('inventory').update({ current_stock: d.stock }).eq('product_id', d.pid).eq('tenant_id', TENANT_ID); } catch (e) { /* 戻す努力のみ */ }
+  }
+}
+// 本番: (1) 在庫数を prevStock へ直接 update（update_stock は使わない）(2) 取り込みの保存で増えた棚卸の行を消す。失敗したら書いた分を戻して止める
+async function pasteUndoRemote(b) {
+  if (!sbClient || !isOnline) return { ok: false, reason: 'オフラインのため' };
+  const pids = b.items.map(x => x.pid);
+  const keep = pasteUndoRowFilter(b);
+  const since = new Date(new Date(b.savedAt).getTime() - PASTE_UNDO_SKEW_MS).toISOString();
+  const done = [];
+  try {
+    const q = await sbClient.from('stocktaking_history').select('id,product_id,stocktaking_date,quantity,previous_quantity').eq('tenant_id', TENANT_ID).in('product_id', pids).gte('stocktaking_date', since);
+    if (q.error || !Array.isArray(q.data)) return { ok: false, reason: '棚卸の記録を読めなかったため' };
+    const del = q.data.filter(h => keep(h.product_id, h.stocktaking_date, h.previous_quantity));
+    if (del.length > pids.length * 2) return { ok: false, reason: `消す記録が${del.length}件と多すぎるため（上限${pids.length * 2}件）` }; // よその記録を消さぬ保険
+    for (const it of b.items) {
+      const p = DATA.products.find(x => x.id === it.pid);
+      if (!p || p.stock === it.prevStock) continue;
+      const u = await sbClient.from('inventory').update({ current_stock: it.prevStock }).eq('product_id', it.pid).eq('tenant_id', TENANT_ID).select('product_id');
+      if (u.error || !u.data || u.data.length !== 1) { await pasteRevertStock(done); return { ok: false, reason: '在庫数を書く権限が無いか通信に失敗したため' }; }
+      done.push({ pid: it.pid, stock: p.stock });
+    }
+    if (del.length) {
+      const d = await sbClient.from('stocktaking_history').delete().eq('tenant_id', TENANT_ID).in('id', del.map(h => h.id)).select('id');
+      if (d.error || !d.data || d.data.length !== del.length) {
+        const gone = new Set((d.data || []).map(x => x.id));
+        if (gone.size) { try { await sbClient.from('stocktaking_history').insert(del.filter(h => gone.has(h.id)).map(h => ({ id: h.id, tenant_id: TENANT_ID, product_id: h.product_id, stocktaking_date: h.stocktaking_date, quantity: h.quantity, previous_quantity: h.previous_quantity }))); } catch (e) { /* 戻す努力のみ */ } }
+        await pasteRevertStock(done);
+        return { ok: false, reason: '棚卸の記録を消す権限が無いか通信に失敗したため' };
+      }
+    }
+    return { ok: true, deleted: del.length };
+  } catch (e) {
+    await pasteRevertStock(done);
+    return { ok: false, reason: '通信に失敗したため' };
+  }
+}
+// 端末: 在庫数・棚卸履歴・未保存の数・印を取り込みの前へ
+function pasteUndoLocal(b) {
+  const keep = pasteUndoRowFilter(b);
+  DATA.stocktakingHistory = (DATA.stocktakingHistory || []).filter(h => !keep(h.productId, h.date, h.previousQuantity));
+  b.items.forEach(it => {
+    const p = DATA.products.find(x => x.id === it.pid);
+    if (p) p.stock = it.prevStock;
+    if (it.prevPending === null || it.prevPending === undefined) delete pendingChanges[it.pid]; else pendingChanges[it.pid] = it.prevPending;
+    if (!it.prevMark) stkClear(it.pid);
+  });
+  persistPendingStockChanges();
+  pasteSaveBackup(null);
+  saveData(DATA);
+  render();
+}
+async function undoPasteImport(skipConfirm) {
+  if (_pasteUndoBusy) return false;
+  const b = pasteLoadBackup();
+  if (!pasteUndoAvailable(new Date())) { showToast('元に戻せません（保存した当日・オンライン・その後に保存が無い時だけ）', 3200); return false; }
+  if (!skipConfirm && !confirm(`直前の取り込み（${b.items.length}件）を取り込みの前の数に戻します。よろしいですか？`)) return false;
+  _pasteUndoBusy = true;
+  try {
+    const r = await pasteUndoRemote(b);
+    if (!r.ok) { showToast(`元に戻せませんでした: ${r.reason}（何も変えていません）`, 4000); return false; }
+    pasteUndoLocal(b);
+    showToast('取り込みの前の数に戻しました');
+    return true;
+  } finally { _pasteUndoBusy = false; }
 }
 
 // ============================
