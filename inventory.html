@@ -524,6 +524,7 @@
   <div class="modal">
     <h2>商品設定 <button class="modal-close" onclick="closeModal('editProduct')">&times;</button></h2>
     <div id="editProductName" style="font-size:18px;font-weight:700;margin-bottom:16px;"></div>
+    <input class="form-input" id="editProductNameInput" aria-label="商品名" autocomplete="off" style="display:none;font-size:16px;font-weight:700;margin-bottom:16px;">
     <div class="form-group">
       <label class="form-label">いつも置いておきたい本数（この数を下回ると発注推奨）</label>
       <input class="form-input" id="editMinStock" type="number" min="0">
@@ -5191,6 +5192,12 @@ function openProductEdit(id) {
   if (!p) return;
   document.getElementById('editProductId').value = id;
   document.getElementById('editProductName').textContent = p.name;
+  if (PRODUCT_RENAME_ENABLED) { // 名前を入力欄で直せる（false なら今までどおり表示だけ）
+    document.getElementById('editProductName').style.display = 'none';
+    const nameInput = document.getElementById('editProductNameInput');
+    nameInput.value = p.name;
+    nameInput.style.display = '';
+  }
   document.getElementById('editMinStock').value = p.minStock || 0;
   document.getElementById('editPrice').value = p.price || 0;
   document.getElementById('editMonthly').value = p.monthlyConsumption || 0;
@@ -5267,10 +5274,110 @@ function useVendorReferenceConsumption() {
   }
 }
 
+// ---- 商品名の変更（商品設定モーダル）----
+// 即戻し: false にすると今までどおり（名前は表示だけ・入力欄は出ない・保存で名前を送らない）
+const PRODUCT_RENAME_ENABLED = true;
+
+// 一覧の並びで p が何番目か（同じ取引先の有効商品・compareProductDisplayOrder と同じ並べ方）。名前だけ差し替えて比べる用。
+function productRenameOrderIndex(p, name) {
+  const list = DATA.products.filter(x => x.vendorId === p.vendorId && x.active !== false)
+    .map(x => x.id === p.id ? Object.assign({}, x, { name }) : x);
+  list.sort(compareProductDisplayOrder);
+  return list.findIndex(x => x.id === p.id);
+}
+
+// 発注の推奨（generateOrderRecommendations と同じ計算）を名前だけ差し替えて求める。読むだけ: orderCart と p.name は必ず元に戻す。
+function productRenameRecSnapshot(p, name) {
+  const savedCart = orderCart; const savedName = p.name;
+  try {
+    p.name = name;
+    generateOrderRecommendations();
+    return new Map(orderCart.map(it => [it.productId, it.quantity]));
+  } finally {
+    p.name = savedName;
+    orderCart = savedCart;
+  }
+}
+
+// 名前を変えると変わり得る仕組みを、変える前に一言ずつ。戻り値は確認文の行（空なら何も変わらない）。
+function productRenameImpactNotes(p, newName) {
+  const notes = [];
+  const vname = DATA.vendors.find(v => v.id === p.vendorId)?.name || '';
+  const isMitsui = vname === 'ミツイ';
+  const before = Object.assign({}, p, { name: p.name }); const after = Object.assign({}, p, { name: newName }); // vendorId 等はそのまま・名前だけ差し替え
+  // トエルの判定・色番（ミツイのトエルは推奨の目安日数・参考値・最低在庫の扱いが変わる）
+  if (isMitsui && isToelProduct(before) !== isToelProduct(after)) {
+    notes.push(isToelProduct(after) ? 'トエルの商品として扱われるようになります（推奨数の計算・参考値が変わります）' : 'トエルの商品として扱われなくなります（推奨数の計算・参考値が変わります）');
+  } else if (isMitsui && isToelProduct(after) && getToelProductCode(before) !== getToelProductCode(after)) {
+    notes.push(`トエルの色番が「${getToelProductCode(before)}」→「${getToelProductCode(after)}」に変わります（参考値・旧→新の対応が変わります）`);
+  }
+  if (isMitsui && getCanonicalToelName(newName) !== newName) {
+    notes.push(`次の読み込みで名前が「${getCanonicalToelName(newName)}」に自動で直ります`);
+  }
+  if (isMitsui && isToelProduct(after) && !hasDemandLinkOrLock(p) && isToelSeedManaged(after) && !isToelSeedManaged(before)) {
+    notes.push('次の読み込みで、いつも置いておきたい本数と月間が色番の参考値で書き換わることがあります');
+  }
+  // 東京理美容商会 → フジシン の自動コピー（L-B〜P-N を名前で照らし合わせ、毎回の読み込みで足りない商品・履歴を作る）
+  const tokyo = DATA.vendors.find(v => v.name === '東京理美容商会' || v.name === '東京理美容' || v.name.includes('東京理美容'));
+  const fujishin = DATA.vendors.find(v => v.name === 'フジシン' || v.name.includes('フジシン'));
+  if (tokyo && fujishin && (p.vendorId === tokyo.id || p.vendorId === fujishin.id)) {
+    const tp = DATA.products.filter(x => x.vendorId === tokyo.id).sort((a, b) => a.sortOrder - b.sortOrder);
+    const st = tp.findIndex(x => x.name === 'L-B'); const en = tp.findIndex(x => x.name === 'P-N');
+    const range = st >= 0 && en >= st ? tp.slice(st, en + 1) : [];
+    const inRange = n => range.some(x => x.name === n);
+    if (p.vendorId === tokyo.id && (p.name === 'L-B' || p.name === 'P-N')) {
+      notes.push('東京理美容商会→フジシンの自動コピーの目印（L-B・P-N）です。名前を変えると読み込みのたびにコピーが止まった旨が出ます');
+    } else if (p.vendorId === tokyo.id && range.some(x => x.id === p.id)) {
+      notes.push('東京理美容商会→フジシンの自動コピーの範囲です。次の読み込みでフジシンに新しい名前の商品が作られ、履歴が写されます');
+    } else if (p.vendorId === fujishin.id && inRange(p.name)) {
+      notes.push('東京理美容商会から自動コピーされた商品です。名前を変えると次の読み込みでフジシンに元の名前の商品が作り直され、履歴が写されます');
+    } else if (p.vendorId === fujishin.id && inRange(newName)) {
+      notes.push('東京理美容商会の同じ名前の商品の履歴が、次の読み込みでこの商品へ写されます');
+    }
+  }
+  // 一覧の並び（トエル ファッションは色番の順）
+  try {
+    if (productRenameOrderIndex(p, p.name) !== productRenameOrderIndex(p, newName)) notes.push('在庫一覧での並び順が変わります');
+  } catch (e) { console.warn('rename order check failed', e); }
+  // 発注の推奨数（旧→新の対応表・比較表・トエルの扱いなど名前に頼る所をまとめて、今と同じ計算で比べる）
+  try {
+    const a = productRenameRecSnapshot(p, p.name); const b = productRenameRecSnapshot(p, newName);
+    const ids = new Set([...a.keys(), ...b.keys()]);
+    const changed = [...ids].filter(k => (a.get(k) || 0) !== (b.get(k) || 0));
+    if (changed.length) {
+      const self = changed.includes(p.id) ? `この商品 ${a.get(p.id) || 0}→${b.get(p.id) || 0}個` : '';
+      const others = changed.filter(k => k !== p.id).length;
+      notes.push(`発注の推奨数が変わります（${[self, others ? `ほか${others}商品` : ''].filter(Boolean).join('・')}）`);
+    }
+  } catch (e) { console.warn('rename rec check failed', e); notes.push('推奨数が変わるかを確かめられませんでした'); }
+  return notes;
+}
+
+// 入力欄の名前を確かめる。戻り値 { ok:false }＝保存しない / { ok:true, name:null }＝名前は変えない / { ok:true, name }＝この名前に変える
+function productRenameCheck(p, raw) {
+  const name = String(raw == null ? '' : raw).trim();
+  if (!name) { showToast('商品名を入力してください'); return { ok: false }; }
+  if (name === p.name) return { ok: true, name: null };
+  const lines = [];
+  const nn = normalizeReferenceName(name);
+  const dup = DATA.products.find(x => x.id !== p.id && x.vendorId === p.vendorId && x.active !== false && normalizeReferenceName(x.name) === nn);
+  if (dup) lines.push(`同じ取引先に同じ名前の商品「${dup.name}」があります`);
+  productRenameImpactNotes(p, name).forEach(n => lines.push(n));
+  if (lines.length && !confirm(`商品名を「${p.name}」→「${name}」に変えます。\n\n${lines.map(l => '・' + l).join('\n')}\n\nこのまま保存しますか？`)) return { ok: false };
+  return { ok: true, name };
+}
+
 async function saveProductEdit() {
   const id = document.getElementById('editProductId').value;
   const p = DATA.products.find(x => x.id === id);
   if (!p) return;
+
+  let newName = null; // 名前を変えるときだけ入る（PRODUCT_RENAME_ENABLED=false なら常に null）
+  if (PRODUCT_RENAME_ENABLED) {
+    const rn = productRenameCheck(p, document.getElementById('editProductNameInput').value);
+    if (!rn.ok) return; // 空・確認で取りやめ: 何も保存せずモーダルはそのまま
+    newName = rn.name;
+  }
 
   const minStock = parseInt(document.getElementById('editMinStock').value) || 0;
   const price = parseInt(document.getElementById('editPrice').value) || 0;
@@ -5297,6 +5404,10 @@ async function saveProductEdit() {
   p.monthlyConsumption = monthly;
   p.seasonalFactor = seasonal;
   if (newDemandMeta) p.demandMeta = newDemandMeta;
+  if (newName !== null) { // 履歴の productName は表示用の写し（読み込みで商品から作り直す値）。normalizeToelProductNames と同じく合わせる
+    p.name = newName;
+    DATA.orderHistory.forEach(h => { if (h.productId === id) h.productName = newName; });
+  }
   saveData(DATA);
   closeModal('editProduct');
   render();
@@ -5306,6 +5417,7 @@ async function saveProductEdit() {
   if (!sbClient || !isOnline) {
     if (newDemandMeta) enqueueSync({ type: 'save_demand_meta', id, meta: demandJson });
     enqueueSync({ type: 'save_product_edit', id, minStock, price, monthly, seasonal });
+    if (newName !== null) enqueueSync({ type: 'rename_product', id, name: newName });
     showToast('保存しました');
     return;
   }
@@ -5316,10 +5428,11 @@ async function saveProductEdit() {
       const { error: dErr } = await sbClient.from('products').update({ [DEMAND_META_COLUMN]: demandJson }).eq('id', id).eq('tenant_id', TENANT_ID);
       if (dErr) throw dErr;
     }
-    await Promise.all([
-      sbClient.from('products').update({ price }).eq('id', id).eq('tenant_id', TENANT_ID),
+    const [pRes] = await Promise.all([
+      sbClient.from('products').update(newName !== null ? { price, name: newName } : { price }).eq('id', id).eq('tenant_id', TENANT_ID),
       sbClient.from('inventory').update({ ideal_stock: minStock, monthly_consumption: monthly, seasonal_factor: seasonal }).eq('product_id', id).eq('tenant_id', TENANT_ID),
     ]);
+    if (newName !== null && pRes && pRes.error) throw pRes.error; // 名前が届かなければ同期待ちに積む
     showToast('保存しました');
     lastSyncTime = new Date();
     updateSyncDisplay();
@@ -5327,6 +5440,7 @@ async function saveProductEdit() {
     console.error('saveProductEdit失敗:', e);
     if (newDemandMeta) enqueueSync({ type: 'save_demand_meta', id, meta: demandJson });
     enqueueSync({ type: 'save_product_edit', id, minStock, price, monthly, seasonal });
+    if (newName !== null) enqueueSync({ type: 'rename_product', id, name: newName });
     showToast('⚠ サーバー保存に失敗（端末には保存済み）');
   }
 }
