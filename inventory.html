@@ -2178,6 +2178,7 @@ function receiveRowInfo(item) {
 // 在庫一覧の名前の下を『最低 3 ・ 月2.1個』に絞る（見た目だけ。値・計算・他画面は不変）。
 // 即戻し: CARD_META_SLIM_ENABLED を false にする（commit 58a1282 と同じ見た目：『在庫: N』『いつも置いておきたい本数: N』『月◯個（棚卸から…）』）。
 const CARD_META_SLIM_ENABLED = true;
+if (CARD_META_SLIM_ENABLED && typeof document !== 'undefined') document.head.insertAdjacentHTML('beforeend', '<style>.card.zero .qty-val{color:var(--danger);}</style>'); // 『在庫: 0』の赤字を消した代わりに、在庫0は右の大きい数字を赤に
 // 月間は数字だけ（出どころ・◯日分は出さない）。丸めは dispMonthlyText と同じ。表示用の月間が無ければ従来どおり手入力の月間、それも無ければ出さない
 function cardMetaSlimMonthly(p, e, daily) {
   if (e) return `月${(Math.round(e.monthly * 10) / 10).toFixed(1)}個`;
