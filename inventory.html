@@ -158,6 +158,7 @@
     .product-stock {
       font-weight: 600;
     }
+    .pending-badge { display:inline-block; margin-top:3px; padding:1px 6px; border-radius:6px; font-size:11px; font-weight:600; line-height:1.4; color:var(--success,#2ecc71); background:rgba(46,204,113,0.12); white-space:nowrap; }
 
     /* ===== Quantity Control ===== */
     .qty-ctrl {
@@ -1979,7 +1980,7 @@ function renderStockView(el) {
             <span class="product-stock">在庫: ${stock}</span>
             <span>いつも置いておきたい本数: ${p.minStock || 0}</span>
             ${avgInfo ? `<span>${avgInfo}</span>` : ''}
-          </div>
+          </div>${pendingBadgeHtml(p.id)}
         </div>
         <div class="qty-ctrl">
           <button class="qty-btn minus" onclick="changeStock('${p.id}',-1)">−</button>
@@ -2173,6 +2174,28 @@ function receiveRowInfo(item) {
   });
   if (ordered === 0 && received === 0) return null;
   return { pid: p.id, ids, outstanding, received, ordered };
+}
+// 在庫一覧の『届き待ち N』印（読むだけ）。即戻し: PENDING_BADGE_ENABLED を false にする（印が出ず、commit e2ff01b と同じ見た目）。
+const PENDING_BADGE_ENABLED = true;
+// 数え方は receiveRowInfo と同じ: 届いたボタンを出せる商品だけ・最後の棚卸の日より前の発注は数えない・orderOutstandingQty の合計
+function pendingBadgeQty(pid) {
+  if (!PENDING_BADGE_ENABLED || !RECEIVE_ENABLED) return 0;
+  const p = (DATA.products || []).find(x => x.id === pid);
+  if (!p || !p.demandMeta || p.demandMeta.foreign) return 0;
+  const stk = lastStocktakeDayKey(pid);
+  let n = 0;
+  (DATA.orderHistory || []).forEach(h => {
+    if (!h || h.productId !== pid) return;
+    const t = new Date(h.date).getTime();
+    if (!Number.isFinite(t)) return;
+    if (stk && toJSTDateKey(new Date(t)) < stk) return;
+    n += orderOutstandingQty(h, DATA.products);
+  });
+  return n;
+}
+function pendingBadgeHtml(pid) {
+  const n = pendingBadgeQty(pid);
+  return n > 0 ? `<div><span class="pending-badge">届き待ち ${n}</span></div>` : '';
 }
 async function receiveRemoteWrite(pid, newStock, newMetaJson, oldMetaJson) {
   if (!sbClient || !isOnline) return { ok: false, reason: 'オフラインのため' };
