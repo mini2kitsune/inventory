@@ -4282,7 +4282,7 @@ function buildProductFlow(pid, now) {
     if (!Number.isFinite(t) || t < cut || t > nowMs) return;
     const q = Number(h.quantity) || 0;
     let tail = '';
-    if (RECEIVE_ENABLED && !(lastStk && toJSTDateKey(new Date(t)) < lastStk)) {
+    if (RECEIVE_ENABLED && p && p.demandMeta && !p.demandMeta.foreign && !(lastStk && toJSTDateKey(new Date(t)) < lastStk)) {
       const out = orderOutstandingQty(h, DATA.products);
       if (out > 0) tail = `（うち${out} 届き待ち）`;
     }
