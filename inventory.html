@@ -5317,24 +5317,6 @@ function productRenameImpactNotes(p, newName) {
   if (isMitsui && isToelProduct(after) && !hasDemandLinkOrLock(p) && isToelSeedManaged(after) && !isToelSeedManaged(before)) {
     notes.push('次の読み込みで、いつも置いておきたい本数と月間が色番の参考値で書き換わることがあります');
   }
-  // 東京理美容商会 → フジシン の自動コピー（L-B〜P-N を名前で照らし合わせ、毎回の読み込みで足りない商品・履歴を作る）
-  const tokyo = DATA.vendors.find(v => v.name === '東京理美容商会' || v.name === '東京理美容' || v.name.includes('東京理美容'));
-  const fujishin = DATA.vendors.find(v => v.name === 'フジシン' || v.name.includes('フジシン'));
-  if (tokyo && fujishin && (p.vendorId === tokyo.id || p.vendorId === fujishin.id)) {
-    const tp = DATA.products.filter(x => x.vendorId === tokyo.id).sort((a, b) => a.sortOrder - b.sortOrder);
-    const st = tp.findIndex(x => x.name === 'L-B'); const en = tp.findIndex(x => x.name === 'P-N');
-    const range = st >= 0 && en >= st ? tp.slice(st, en + 1) : [];
-    const inRange = n => range.some(x => x.name === n);
-    if (p.vendorId === tokyo.id && (p.name === 'L-B' || p.name === 'P-N')) {
-      notes.push('東京理美容商会→フジシンの自動コピーの目印（L-B・P-N）です。名前を変えると読み込みのたびにコピーが止まった旨が出ます');
-    } else if (p.vendorId === tokyo.id && range.some(x => x.id === p.id)) {
-      notes.push('東京理美容商会→フジシンの自動コピーの範囲です。次の読み込みでフジシンに新しい名前の商品が作られ、履歴が写されます');
-    } else if (p.vendorId === fujishin.id && inRange(p.name)) {
-      notes.push('東京理美容商会から自動コピーされた商品です。名前を変えると次の読み込みでフジシンに元の名前の商品が作り直され、履歴が写されます');
-    } else if (p.vendorId === fujishin.id && inRange(newName)) {
-      notes.push('東京理美容商会の同じ名前の商品の履歴が、次の読み込みでこの商品へ写されます');
-    }
-  }
   // 一覧の並び（トエル ファッションは色番の順）
   try {
     if (productRenameOrderIndex(p, p.name) !== productRenameOrderIndex(p, newName)) notes.push('在庫一覧での並び順が変わります');
@@ -5353,11 +5335,30 @@ function productRenameImpactNotes(p, newName) {
   return notes;
 }
 
+// 東京理美容商会→フジシンの自動コピー（copyTokyoRangeToFujishin・読み込みのたび本番へ書く）は名前で照らし合わせるので、
+// それに結び付いた商品の名前は変えさせない（変えると重複商品・履歴の写しが本番に作られ、アプリ内で戻せない）。
+// 取引先の見つけ方・範囲（東京の sortOrder 順で L-B〜P-N）・名前の完全一致は copyTokyoRangeToFujishin と同じ。止めるとき true。
+function productRenameCopyLock(p, newName) {
+  const tokyo = DATA.vendors.find(v => v.name === '東京理美容商会' || v.name === '東京理美容' || v.name.includes('東京理美容'));
+  const fujishin = DATA.vendors.find(v => v.name === 'フジシン' || v.name.includes('フジシン'));
+  if (!tokyo || !fujishin || (p.vendorId !== tokyo.id && p.vendorId !== fujishin.id)) return false;
+  const tp = DATA.products.filter(x => x.vendorId === tokyo.id).sort((a, b) => a.sortOrder - b.sortOrder);
+  const st = tp.findIndex(x => x.name === 'L-B'); const en = tp.findIndex(x => x.name === 'P-N');
+  const range = st >= 0 && en >= st ? tp.slice(st, en + 1) : [];
+  const inRange = n => range.some(x => x.name === n);
+  // 東京: 目印（L-B・P-N）そのもの・範囲内の商品・ほかの商品を目印の名前へ変える（範囲がずれる）
+  if (p.vendorId === tokyo.id && (p.name === 'L-B' || p.name === 'P-N' || newName === 'L-B' || newName === 'P-N' || range.some(x => x.id === p.id))) return true;
+  // フジシン: コピー済み（範囲内の名前）・ほかの商品を範囲内の名前へ変える
+  if (p.vendorId === fujishin.id && (inRange(p.name) || inRange(newName))) return true;
+  return false;
+}
+
 // 入力欄の名前を確かめる。戻り値 { ok:false }＝保存しない / { ok:true, name:null }＝名前は変えない / { ok:true, name }＝この名前に変える
 function productRenameCheck(p, raw) {
   const name = String(raw == null ? '' : raw).trim();
   if (!name) { showToast('商品名を入力してください'); return { ok: false }; }
   if (name === p.name) return { ok: true, name: null };
+  if (productRenameCopyLock(p, name)) { showToast('この商品の名前は東京理美容商会→フジシンの自動コピーで使っているため変えられません（名前を元に戻せば他は保存できます）', 4000); return { ok: false }; }
   const lines = [];
   const nn = normalizeReferenceName(name);
   const dup = DATA.products.find(x => x.id !== p.id && x.vendorId === p.vendorId && x.active !== false && normalizeReferenceName(x.name) === nn);
