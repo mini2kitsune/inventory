@@ -6627,8 +6627,14 @@ let _pasteState = null; // 確認一覧の中身
 let _pasteText = '';
 let _pasteUndoBusy = false;
 function pasteImportKey() { return `inventory_import_last_${TENANT_ID}`; }
-function pasteLoadBackup() {
-  try { const b = JSON.parse(localStorage.getItem(pasteImportKey()) || 'null'); return b && Array.isArray(b.items) ? b : null; } catch (e) { return null; }
+function pasteLoadBackup(now) {
+  let b = null;
+  try { b = JSON.parse(localStorage.getItem(pasteImportKey()) || 'null'); } catch (e) { return null; }
+  if (!b || !Array.isArray(b.items)) return null;
+  // 控えは取り込んだ当日（JST）だけ。前日以前の控えは捨てる（翌日に前日の手入力が戻らぬように）
+  const at = new Date(b.at);
+  if (!b.at || isNaN(at.getTime()) || toJSTDateKey(at) !== toJSTDateKey(now || new Date())) { pasteSaveBackup(null); return null; }
+  return b;
 }
 function pasteSaveBackup(b) {
   try { if (b) localStorage.setItem(pasteImportKey(), JSON.stringify(b)); else localStorage.removeItem(pasteImportKey()); return true; } catch (e) { return false; }
@@ -6774,7 +6780,7 @@ function pasteOutstandingSinceLastCount(pid) {
 function pasteRowValue(r) { return r.edited !== undefined && r.edited !== null ? r.edited : r.qty; }
 function pasteEvalRow(r, now) {
   r.qty = r.parts.reduce((a, b) => a + b, 0);
-  r.flags = { a: !r.pid, b: !!r.unsure, c: false, d: false, f: false, old: false };
+  r.flags = { a: !r.pid, b: !!r.unsure, c: false, d: false, f: false, old: false, p: !!r.pid && !!r.part }; // p: 名前の一部で照合（入れる対象のまま目印）
   if (!r.pid) return r;
   const p = DATA.products.find(x => x.id === r.pid);
   if (!p) { r.pid = null; r.flags.a = true; return r; }
@@ -6789,7 +6795,7 @@ function pasteEvalRow(r, now) {
   if (r.useManual === undefined) r.useManual = r.flags.f; // 手で入れた数を初めは残す
   return r;
 }
-function pasteNeedsConfirm(r) { const f = r.flags; return f.a || f.b || f.c || f.d || f.f || f.old; }
+function pasteNeedsConfirm(r) { const f = r.flags; return f.a || f.b || f.c || f.d || f.f || f.old || f.p; }
 function buildPasteReview(text, now) {
   const { items, unreadable } = parsePasteCounts(text);
   const rows = [], held = [], byPid = new Map();
@@ -6801,6 +6807,7 @@ function buildPasteReview(text, now) {
       let row = byPid.get(m.pid);
       if (!row) { row = { pid: m.pid, cands: [], parts: [], texts: [], unsure: false, via: m.via }; byPid.set(m.pid, row); rows.push(row); }
       row.parts.push(it.qty); row.texts.push(it.raw); if (it.unsure) row.unsure = true; // 同じ商品が何度も出たら足す（棚＋箱）
+      if (m.via === 'part') row.part = true; // ⑤名前を含むで当たった項目が1つでもあれば要確認
     } else if (m.status === 'cands') {
       rows.push({ pid: null, cands: m.cands, parts: [it.qty], texts: [it.raw], unsure: it.unsure, name: it.name, include: false });
     } else held.push(it);
@@ -6885,6 +6892,7 @@ function pasteRowHtml(r, i) {
   if (f.b) tags += tag('AIが自信なし', 'var(--warning)');
   if (f.c) tags += tag('差が大きい', 'var(--warning)');
   if (f.d) tags += tag('発注が無いのに増えた', 'var(--warning)');
+  if (f.p) tags += tag('名前の一部で照合', 'var(--warning)');
   let body = '';
   if (!r.pid) {
     body = `<div style="font-size:12px;color:var(--text-sub);">「${esc(r.texts.join(' ／ '))}」 候補が${r.cands.length}つあります。押して選んでください（選ぶまで入りません）</div>
@@ -7054,6 +7062,13 @@ async function pasteUndoRemote(b) {
     const q = await sbClient.from('stocktaking_history').select('id,product_id,stocktaking_date,quantity,previous_quantity').eq('tenant_id', TENANT_ID).in('product_id', pids).gte('stocktaking_date', since);
     if (q.error || !Array.isArray(q.data)) return { ok: false, reason: '棚卸の記録を読めなかったため' };
     const del = q.data.filter(h => keep(h.product_id, h.stocktaking_date, h.previous_quantity));
+    // 取り込みの後に同じ商品の棚卸（別の端末など）が本番にあれば止める（上書きしない）
+    const t1 = new Date(b.savedAt).getTime() + PASTE_UNDO_SKEW_MS;
+    if (q.data.some(h => new Date(h.stocktaking_date).getTime() > t1)) return { ok: false, reason: '取り込みの後に同じ商品の棚卸が本番にあるため' };
+    // 数の変わった商品は、消す取り込みの行が本番に1行以上あること（無いのに在庫だけ戻すと記録と食い違う）
+    const delPids = new Set(del.map(h => h.product_id));
+    const changed = b.items.filter(it => { const p = DATA.products.find(x => x.id === it.pid); return p && p.stock !== it.prevStock; });
+    if (changed.some(it => !delPids.has(it.pid))) return { ok: false, reason: '取り込みの記録が見つからないため' };
     if (del.length > pids.length * 2) return { ok: false, reason: `消す記録が${del.length}件と多すぎるため（上限${pids.length * 2}件）` }; // よその記録を消さぬ保険
     for (const it of b.items) {
       const p = DATA.products.find(x => x.id === it.pid);
