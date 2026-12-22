@@ -21,23 +21,23 @@ jobs:
       SUPABASE_PUBLISHABLE_KEY: sb_publishable_VbmYrasMK9ieIv9e8KiBJA_Eh1BuhN2
       NTFY_TOPIC: kitsune-shogun-news-8x2k
     steps:
-      - name: Read one row from vendors via PostgREST (read only)
+      - name: List Storage buckets (read only, reaches the DB)
         run: |
           set -u
+          # GET /storage/v1/bucket は Storage API が DB の storage.buckets に対し RLS 下の SELECT を実行する。
+          # 公開用鍵（anon）ではバケットが見えないため、SELECT が正常に実行され 0 件（[]）が HTTP 200 で返る。
+          # ＝エラーではない正常なクエリが毎日 DB に届く。成功判定は HTTP 200 のみ。
           code=$(curl -sS -o body.json -w '%{http_code}' --max-time 30 \
             -H "apikey: ${SUPABASE_PUBLISHABLE_KEY}" \
-            "${SUPABASE_URL}/rest/v1/vendors?select=id&limit=1") || code=000
+            "${SUPABASE_URL}/storage/v1/bucket") || code=000
           echo "HTTP ${code}"
-          pg_code=$(python3 -c 'import json;d=json.load(open("body.json"));print(d.get("code","") if isinstance(d,dict) else "")' 2>/dev/null || true)
-          echo "Postgres code: ${pg_code:-none}"
-          # 200            : RLS 下で SELECT が実行された（0件でも DB に届いている）
-          # 401 + 42501    : Postgres 自身が「permission denied for table」を返した＝クエリは DB で実行されている
-          #                  （現状、公開鍵の anon ロールには SELECT 権限が無いためこちらになる）
-          if [ "$code" = "200" ] || { [ "$code" = "401" ] && [ "$pg_code" = "42501" ]; }; then
+          head -c 300 body.json 2>/dev/null || true
+          echo
+          if [ "$code" = "200" ]; then
             echo "Supabase keepalive OK"
             exit 0
           fi
-          curl -sS --max-time 15 -d "Supabase keepalive 失敗 (HTTP ${code}${pg_code:+ / ${pg_code}})" "https://ntfy.sh/${NTFY_TOPIC}" || true
+          curl -sS --max-time 15 -d "Supabase keepalive 失敗 (HTTP ${code})" "https://ntfy.sh/${NTFY_TOPIC}" || true
           exit 1
 
       - name: Keep this schedule from being auto-disabled after 60 days
